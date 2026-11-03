@@ -3021,6 +3021,8 @@ int main(int argc, const char** argv)
     bool skip_to_manual = false;
     // no visualization
     // GLOBAL bool visuals_enabled = false;
+    // visualize the external forces applied to the hand
+    bool visualize_forces = false;
     // don't save results to file
     bool skip_result_export = false;
     // do not move the thorax around
@@ -3160,6 +3162,8 @@ int main(int argc, const char** argv)
             skip_to_manual = true;
         else if (!strcmp(argv[i_arg], "--no_visuals"))
             visuals_enabled = false;
+        else if (!strcmp(argv[i_arg], "--visualize_forces"))
+            visualize_forces = true;
         else if (!strcmp(argv[i_arg], "--skip_export"))
             skip_result_export = true;
         else if (!strcmp(argv[i_arg], "--vertical_thorax"))
@@ -3186,6 +3190,7 @@ int main(int argc, const char** argv)
             std::cout << "  --torque_nf_ou <filename>  Filename for actuating torques computed without external forces."
                       << std::endl;
             std::cout << "  --no_visuals            Suppresses opening the window and visualization of the simualtion." << std::endl;
+            std::cout << "  --visualize_forces      Visualize the external forces applied to the hand." << std::endl;
             std::cout << "  --skip_export           Skip exporint whatever results and data were generated." << std::endl;
             std::cout << "  --vertical_thorax       Makes the thorax vertical (does not change from the default model position)." << std::endl;
             std::cout << "  --verbose               Enable verbose reports." << std::endl;
@@ -3553,10 +3558,12 @@ int main(int argc, const char** argv)
             // prepare to render
             prepare();
 
-            // thumb
-            add_external_forces_visualization(le_phc_storage.back(), -1);
-            // fingers
-            add_external_forces_visualization(ri_phc_storage.back());
+            if (visualize_forces && !le_phc_storage.empty()) {
+                // thumb
+                add_external_forces_visualization(le_phc_storage.back(), -1);
+                // fingers
+                add_external_forces_visualization(ri_phc_storage.back());
+            }
 
             // render
             render(window);

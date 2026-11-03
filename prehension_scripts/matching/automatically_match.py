@@ -35,6 +35,10 @@ if __name__ == '__main__':
         action='store_true',
         help='Visualize the grasping motion. Disables parallel execution.')
     parser.add_argument(
+        '--visualize_forces',
+        action='store_true',
+        help='Visualize the external forces applied to the hand. Requires --visualize.')
+    parser.add_argument(
         '--skip_export',
         action='store_true',
         help='Does not export the results. Useful when just trying to visualize the trial,'
@@ -58,6 +62,8 @@ if __name__ == '__main__':
 
     if (not args.visualize and args.write_video):
         raise Exception("Cannot specify --write_video without --visualize")
+    if (not args.visualize and args.visualize_forces):
+        raise Exception("Cannot specify --visualize_forces without --visualize")
 
     start_time = time.time()
     automatically_match(
@@ -66,6 +72,7 @@ if __name__ == '__main__':
         args.overwrite,
         args.executable_filename,
         args.visualize,
+        args.visualize_forces,
         args.skip_export,
         args.write_video,
         args.quality_threshold,

@@ -11,7 +11,7 @@ from ..tools.logs import rs, ws
 
 # to be run in parallel
 def match_trial(executable_filename, trial, model_filename, adjustment_filename, visualize,
-                skip_export, write_video, quality_threshold, verbose):
+                visualize_forces, skip_export, write_video, quality_threshold, verbose):
     # unpack
     ja_filename = trial.post_kinematic_filename_csv
     post_ps_filenames = trial.get_post_ps_filenames()
@@ -23,7 +23,8 @@ def match_trial(executable_filename, trial, model_filename, adjustment_filename,
     tors_nf_ou = trial.torques_nf_filename
 
     command = (
-        '{executable_filename} -m "{model_filename}" {visualize}{skip_export}{quality_threshold}'
+        '{executable_filename} -m "{model_filename}" {visualize}{visualize_forces}{skip_export}'
+        '{quality_threshold}'
         '  '  # --vertical_thorax
         '--ja_in "{ja_filename}" --torque_ou "{tors_ou}" --torque_nf_ou "{tors_nf_ou}" '
         '--leps_in "{leps_in}" --rips_in "{reps_in}" '
@@ -36,6 +37,7 @@ def match_trial(executable_filename, trial, model_filename, adjustment_filename,
             adjustment_arg=(' --adj "{}"'.format(adjustment_filename)
                             if adjustment_filename is not None else ''),
             visualize='' if visualize else ' --no_visuals ',
+            visualize_forces=' --visualize_forces ' if visualize_forces else '',
             skip_export=' --skip_export ' if skip_export else '',
             quality_threshold=(' --quality_threshold {} '.format(quality_threshold)
                                if quality_threshold is not None and trial.success else ''),
@@ -52,7 +54,8 @@ def match_trial(executable_filename, trial, model_filename, adjustment_filename,
 
 def automatically_match(
         preset, sessions, trials_sel, temp, processes, overwrite,
-        executable_filename, visualize, skip_export, write_video, quality_threshold, verbose):
+        executable_filename, visualize, visualize_forces, skip_export, write_video,
+        quality_threshold, verbose):
     """Automatically matches sensels with hand segments using MuJoCo program.
 
     Arguments:
@@ -65,6 +68,7 @@ def automatically_match(
         overwrite {bool} -- Overwrites the created files if they exist.
         executable_filename {str} --- Filename of the executable MuJoCo file.
         visualize {bool} -- Visualize the grasping motion. Disables parallel execution.
+        visualize_forces {bool} -- Visualize the external forces applied to the hand.
         skip_export {bool} --- Does not export the results. Useful when just trying to visualize
             the trial, instead of specifying `overwrite`.
         write_video {bool} --- Write video during force matching simulation, when running.
@@ -160,6 +164,7 @@ def automatically_match(
             [mstruct['mujoco_model_sensorized'] for _ in trials],
             adjustment_filenames,
             [visualize]*len(trials),
+            [visualize_forces]*len(trials),
             [skip_export]*len(trials),
             [write_video]*len(trials),
             [quality_threshold]*len(trials),
