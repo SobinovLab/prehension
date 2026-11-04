@@ -517,3 +517,65 @@ def import_triangulated_csv(filename):
         data[k] = list(zip(*data[k]))
 
     return frame_numbers, data
+
+
+def import_dlc_csv(filename, threshold=None):
+    '''Imports a DeepLabCut-style 2D marker CSV (one row per video frame).
+
+    The header rows end with the 'coords' row (x, y, likelihood per bodypart), preceded by
+    the 'bodyparts' row (and 'scorer'/'individuals' rows, which are ignored).  The first
+    column is the frame number.
+
+    Arguments:
+        filename {str} -- CSV filename.
+    Keyword Arguments:
+        threshold {float or None} -- points with likelihood below it are set to NaN.
+            No thresholding if None. (default: {None})
+    Returns a tuple of:
+        bodyparts {list of str} -- marker names.
+        frame_numbers {ndarray of int} -- frame number of each row.
+        points {ndarray NFrames X NBodyparts X 2} -- image coordinates (x, y), pixels.
+        likelihoods {ndarray NFrames X NBodyparts} -- likelihood of each point.
+    '''
+    with open(filename, 'r') as f:
+        rdr = csv.reader(f)
+
+        header = []
+        for li in rdr:
+            header.append(li)
+            if li[0].strip() == 'coords':
+                break
+        if len(header) < 2 or header[-1][0].strip() != 'coords':
+            raise ValueError('{} does not look like a DLC 2D marker file.'.format(filename))
+        bp_row = [v.strip() for v in header[-2][1:]]
+        coord_row = [v.strip() for v in header[-1][1:]]
+
+        frame_numbers = []
+        data_raw = []
+        for li in rdr:
+            if len(li) == 0:
+                continue
+            frame_numbers.append(int(float(li[0])))
+            data_raw.append([float(v) if v != '' else math.nan for v in li[1:]])
+
+    bodyparts = []
+    for bp in bp_row:
+        if bp not in bodyparts:
+            bodyparts.append(bp)
+
+    data_raw = np.array(data_raw, dtype=float).reshape((len(frame_numbers), len(coord_row)))
+    points = np.full((len(frame_numbers), len(bodyparts), 2), np.nan)
+    likelihoods = np.full((len(frame_numbers), len(bodyparts)), np.nan)
+    for icol, (bp, coord) in enumerate(zip(bp_row, coord_row)):
+        ibp = bodyparts.index(bp)
+        if coord == 'x':
+            points[:, ibp, 0] = data_raw[:, icol]
+        elif coord == 'y':
+            points[:, ibp, 1] = data_raw[:, icol]
+        elif coord == 'likelihood':
+            likelihoods[:, ibp] = data_raw[:, icol]
+
+    if threshold is not None:
+        points[likelihoods < threshold] = np.nan
+
+    return bodyparts, np.array(frame_numbers, dtype=int), points, likelihoods

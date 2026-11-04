@@ -27,6 +27,7 @@ import numpy as np
 import scipy
 import tqdm
 from reporting_pool import ReportingPool
+from scipy.spatial.transform import Rotation
 
 from ..tools import io
 from ..tools import opensim_io
@@ -38,10 +39,15 @@ from ..tools.logs import rs, ws
 # TODO read from mstruct
 JA_FREQUENCY = 50
 JA_TIME_PERIOD_MS = 1000 / JA_FREQUENCY
+# body-fixed rotation sequence of rot1 (z), rot2 (y), rot3 (x) in the OpenSim CustomJoints
+OSIM_EULER_SEQ = 'ZYX'
 
 
-# to be run in parallel
-def transform_trial(trial, mdof, ja_filter, object_def, make_plots=False):
+def rot_indices(mdof, prefix):
+    return [mdof['{}{}'.format(prefix, i)]['index'] for i in (1, 2, 3)]
+
+
+def load_trial(trial, mdof, ja_filter):
     # load joint angles
     f_dof_names, ja_times, dofs = opensim_io.import_mot(trial.pre_kinematic_filename)
     ja_times = np.array(ja_times)
@@ -88,7 +94,6 @@ def transform_trial(trial, mdof, ja_filter, object_def, make_plots=False):
     # trim to the common time period
     time_slice = tools.filters.get_slice_to_time_base(tmin, n_times, ja_times)
     dofs = dofs[:, time_slice]
-    dofs_prefilter = copy.deepcopy(dofs)
     # downsample pressure sensors
     for i_ps, ps_times in enumerate(ps_times_tot):
         ps_matrices_tot[i_ps] = tools.filters.downsample_at_timeseries(
@@ -104,6 +109,25 @@ def transform_trial(trial, mdof, ja_filter, object_def, make_plots=False):
     ap_end = tools.misc.find_last(ps_force_above_thr) + 1  # end + 1
     ap_mask = np.zeros(np.size(common_times)).astype(bool)
     ap_mask[ap_start:ap_end] = True
+
+    return common_times, dofs, ps_matrices_tot, ap_mask
+
+
+def get_ps_orientation(trial, mdof, ja_filter):
+    '''Median world orientation of the pressure sensor during the active period.'''
+    _, dofs, _, ap_mask = load_trial(trial, mdof, ja_filter)
+    thorax, ps = [
+        Rotation.from_euler(
+            OSIM_EULER_SEQ, np.median(dofs[rot_indices(mdof, p)][:, ap_mask], axis=1),
+            degrees=True)
+        for p in ('Thorax_rot', 'ps_rot')]
+    return thorax * ps
+
+
+# to be run in parallel
+def transform_trial(trial, mdof, ja_filter, object_def, ps_vertical_rotation, make_plots=False):
+    common_times, dofs, ps_matrices_tot, ap_mask = load_trial(trial, mdof, ja_filter)
+    dofs_prefilter = copy.deepcopy(dofs)
 
     ## redo the pressure sensor position from average center position and recorded desired
     ## rotation angle. Use minimum width between the sensor surfaces as minimum width measured with
@@ -139,6 +163,13 @@ def transform_trial(trial, mdof, ja_filter, object_def, make_plots=False):
     dofs[ps_rot_i_1, ap_mask] = np.median(dofs[ps_rot_i_1, ap_mask])
     dofs[ps_rot_i_2, ap_mask] = np.median(dofs[ps_rot_i_2, ap_mask])
     dofs[ps_rot_i_3, ap_mask] = np.median(dofs[ps_rot_i_3, ap_mask])
+
+    # rotate the world around the thorax so that the pressure sensor at tilt=0 is vertical
+    if ps_vertical_rotation is not None:
+        th_rot_is = rot_indices(mdof, 'Thorax_rot')
+        dofs[th_rot_is] = (ps_vertical_rotation * Rotation.from_euler(
+            OSIM_EULER_SEQ, dofs[th_rot_is].T, degrees=True)).as_euler(
+                OSIM_EULER_SEQ, degrees=True).T
 
     # # TODO remove - potentially not needed
     # # push DOFs deeper within its ROM
@@ -298,6 +329,22 @@ def process_and_align_data(
         rs('Found {} trials: {}'.format(
             len(trials), ', '.join([str(t.trial_number) for t in trials])))
 
+        # average pressure sensor orientation over all tilt=0 trials of the session
+        ps_vertical_rotation = None
+        if mstruct['vertical_ps'] and len(trials) > 0:
+            tilt0_trials = [
+                trial for trial in msession if trial.do_all_pre_files_exist() and
+                mobject[trial.object_id]['def']['pos_tilt(deg)'] == 0]
+            if len(tilt0_trials) > 0:
+                ps_orientation = Rotation.concatenate([
+                    get_ps_orientation(trial, copy.deepcopy(mdof), ja_filter)
+                    for trial in tqdm.tqdm(tilt0_trials, ncols=100, desc='PS orientation')]).mean()
+                rs('Average PS orientation at tilt=0 ({}): {} deg'.format(
+                    OSIM_EULER_SEQ, ps_orientation.as_euler(OSIM_EULER_SEQ, degrees=True)))
+                ps_vertical_rotation = ps_orientation.inv()
+            else:
+                ws('No tilt=0 trials found, pressure sensor will not be made vertical.')
+
         os.makedirs(mstruct['post_ja_dir'], exist_ok=True)
         os.makedirs(mstruct['post_ps_dir'], exist_ok=True)
 
@@ -306,6 +353,7 @@ def process_and_align_data(
             [copy.deepcopy(mdof) for _ in trials],
             [ja_filter for _ in trials],
             object_defs,
+            [ps_vertical_rotation for _ in trials],
             [make_plots for _ in trials]
         ]))
 

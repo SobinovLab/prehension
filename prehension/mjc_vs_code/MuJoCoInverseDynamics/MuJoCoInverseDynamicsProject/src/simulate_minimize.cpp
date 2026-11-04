@@ -3192,7 +3192,7 @@ int main(int argc, const char** argv)
             std::cout << "  --no_visuals            Suppresses opening the window and visualization of the simualtion." << std::endl;
             std::cout << "  --visualize_forces      Visualize the external forces applied to the hand." << std::endl;
             std::cout << "  --skip_export           Skip exporint whatever results and data were generated." << std::endl;
-            std::cout << "  --vertical_thorax       Makes the thorax vertical (does not change from the default model position)." << std::endl;
+            std::cout << "  --vertical_thorax       Keeps the thorax translation at the default model position (rotation is applied)." << std::endl;
             std::cout << "  --verbose               Enable verbose reports." << std::endl;
             std::cout << "  -h, --help				Display this message." << std::endl;
             // todo add: starting with run
@@ -3314,11 +3314,8 @@ int main(int argc, const char** argv)
         }
     }
 
-    // if want to stabilize thorax
-    const std::vector<std::string> base_jas{"Thorax_rot1",
-                                            "Thorax_rot2",
-                                            "Thorax_rot3",
-                                            "Thorax_tra1",
+    // if want to stabilize thorax (rotation is applied to keep the pressure sensor vertical)
+    const std::vector<std::string> base_jas{"Thorax_tra1",
                                             "Thorax_tra2",
                                             "Thorax_tra3"};
     const std::vector<std::string> ignore_acc_jas{"Thorax_rot1",
