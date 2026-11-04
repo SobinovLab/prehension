@@ -4,10 +4,11 @@
 Poisson GLM encoding models of individual neurons / channels, per session.
 
 For a session, assembles a continuous design across the session's trials -- each unit's
-binned, smoothed firing rate as the response, and a behavioural signal (joint angles,
-joint velocity, digit or segment forces, torques) resampled onto the same bins as the
-covariates -- and fits a cross-validated Poisson GLM per unit (tools.encoding), scoring
-each with the deviance-based pseudo-R2 and its predictor-count-adjusted variant.  The
+binned firing rate as the response (unsmoothed by default; FILTER_SIGMA), and a behavioural
+signal (joint angles, joint velocity, digit or segment forces, torques) resampled onto the
+same bins as the covariates -- and fits a cross-validated Poisson GLM per unit
+(tools.encoding), scoring each with the deviance-based pseudo-R2 and its
+predictor-count-adjusted variant.  The
 per-unit performance and the full fit specification are written, human-readably, to the
 session's ``encoding/`` folder, one file per predictor (and per neural source).
 
@@ -49,14 +50,13 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import os
 
 import numpy as np
-import scipy.ndimage
 
 from ..tools import io, filters
 from ..tools.constants import DISTAL_DOFS, PROXIMAL_DOFS, ALL_DOFS
 from ..tools.logs import rs, ws
 from ..tools.stats import run_pca
 from ..tools.encoding import fit_glms_over_units
-from ..neural_processing.common.spikes import FILTER_SIGMA, resolve_neuron_selection
+from ..neural_processing.common.spikes import smooth_rate, resolve_neuron_selection
 from ..neural_plotting.common.behaviour import get_timepoint
 from ..neural_plotting.common.pooling import load_session_trials
 from . import behavior_pooling
@@ -94,6 +94,10 @@ JOINT_GROUPS = {'hand': DISTAL_DOFS, 'proximal': PROXIMAL_DOFS, 'all': ALL_DOFS}
 DEFAULT_JOINT_GROUP = 'hand'
 
 ENCODING_SUBDIR = 'encoding'
+
+# SD (s) of the Gaussian smoothing of the binned rate before fitting; 0 -> unsmoothed counts
+# (the Poisson GLM models the binned spike rate directly).
+FILTER_SIGMA = 0.0
 
 # lag sweep (seconds); the step defaults to the bin width (1/fps) so lags fall on bins.
 LAG_MIN = -1.0
@@ -296,12 +300,13 @@ def _pool_encoding_trials(server, processed_server, session, predictor, bin_widt
     requested / when the sorted file is missing), pairs TTL pulses to trials positionally
     (meta_neural skip_ttl / skip_ttl_last / skip_ttl_intermediate and meta_structure
     skip_trials), and for every successful trial that has the
-    predictor: bins + Gaussian-smooths each unit's rate and resamples every predictor
-    channel onto the same bin centres (seconds-since-TTL frame).  A combined-group predictor
-    (PREDICTOR_GROUPS) concatenates its base predictors' channels, over their overlapping time
-    range, into one design.  When `period` is not
-    PERIOD_ALL each trial is then cropped to that sub-period's window (_trial_period_window,
-    from timepoints.csv); the smoothing runs on the whole trial first, so the crop adds no
+    predictor: bins each unit's rate -- Gaussian-smoothed with SD `filter_sigma` (s) only when
+    it is positive; the default FILTER_SIGMA = 0 leaves it unsmoothed -- and resamples every
+    predictor channel onto the same bin centres (seconds-since-TTL frame).  A combined-group
+    predictor (PREDICTOR_GROUPS) concatenates its base predictors' channels, over their
+    overlapping time range, into one design.  When `period` is not PERIOD_ALL each trial
+    is then cropped to that sub-period's window (_trial_period_window, from
+    timepoints.csv); any smoothing runs on the whole trial first, so the crop adds no
     edge artefact, and trials without a valid window are dropped.  Returns
     (trials_X, trials_Y, unit_ids, channel_names, bin_width, fps), where trials_X[i] is
     (n_bins_i, n_channels) and trials_Y[i] is (n_bins_i, n_units); the caller applies the
@@ -323,7 +328,6 @@ def _pool_encoding_trials(server, processed_server, session, predictor, bin_widt
         bin_width = 1.0 / fps
 
     freq = 1.0 / bin_width
-    sigma_bins = filter_sigma / bin_width
 
     components = _group_components(predictor)
     trials_X, trials_Y, names = [], [], None
@@ -351,7 +355,7 @@ def _pool_encoding_trials(server, processed_server, session, predictor, bin_widt
         rate = np.zeros((centers.size, n_units))
         for i_n in range(n_units):
             counts, _ = np.histogram(trial.spikes[i_n], bins=bins)
-            rate[:, i_n] = scipy.ndimage.gaussian_filter1d(counts * freq, sigma_bins)
+            rate[:, i_n] = smooth_rate(counts * freq, filter_sigma, bin_width)
 
         # concatenate every component's channels, each interpolated onto the shared centres;
         # a group's channels are prefixed by their base predictor to keep the names distinct

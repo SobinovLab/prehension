@@ -126,6 +126,17 @@ def aligned_rate(spike_times, tp, bins, filter_sigma=FILTER_SIGMA):
     return scipy.ndimage.gaussian_filter1d(counts / bin_width, filter_sigma / bin_width)
 
 
+def smooth_rate(rate, filter_sigma, bin_width):
+    """Gaussian-smooth a binned rate trace with SD ``filter_sigma`` (s).
+
+    A falsy or non-positive ``filter_sigma`` disables the smoothing and returns ``rate``
+    unchanged (scipy's Gaussian filter is undefined at SD 0).
+    """
+    if not filter_sigma or filter_sigma <= 0:
+        return rate
+    return scipy.ndimage.gaussian_filter1d(rate, filter_sigma / bin_width)
+
+
 def resolve_neuron_selection(unit_ids, neuron_ids):
     """Map requested unit ids to indices into unit_ids.  None/[] -> all."""
     if not neuron_ids:

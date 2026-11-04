@@ -59,10 +59,10 @@ import matplotlib.pyplot as plt
 from ..tools import plotting
 from ..tools.logs import rs, ws
 from ..tools.cmd_args import sessions_name_stub
-from ..neural_processing.common.spikes import BIN_WIDTH, FILTER_SIGMA
+from ..neural_processing.common.spikes import BIN_WIDTH
 from ..neural_processing.common.population import MIN_RATE_HZ
 from ..neural_plotting.common.pooling import (
-    pool_cross_correlations, PRE_LAG, POST_LAG, FORCE_ACTIVE_FRACTION)
+    pool_cross_correlations, PRE_LAG, POST_LAG, FORCE_ACTIVE_FRACTION, XCORR_FILTER_SIGMA)
 from ..neural_plotting.common.traces import resolve_pooled_save_dir, figure_filename
 
 
@@ -353,7 +353,7 @@ def plot_depth_peak_lag_scatter(sessions_results, lag_times, pre_lag, post_lag, 
 # Orchestrator
 # ---------------------------------------------------------------------------
 def figure_cross_correlation(server, processed_server, sessions, bin_width=BIN_WIDTH,
-                             filter_sigma=FILTER_SIGMA, pre_lag=PRE_LAG, post_lag=POST_LAG,
+                             filter_sigma=XCORR_FILTER_SIGMA, pre_lag=PRE_LAG, post_lag=POST_LAG,
                              force_fraction=FORCE_ACTIVE_FRACTION, only_good=False,
                              min_rate=MIN_RATE_HZ, use_threshold_crossings=False,
                              processes=1, drift_correct=True,
@@ -364,6 +364,7 @@ def figure_cross_correlation(server, processed_server, sessions, bin_width=BIN_W
     server; per-session recording/skip_ttl/good_neurons come from each session's
     meta_neural.json) and plots one subplot per session.  `pre_lag` / `post_lag` are
     the cross-correlation lags explored before/after zero (seconds, default 0.5);
+    `filter_sigma` is the SD (s) of the rate's Gaussian smoothing (default 0: unsmoothed);
     `force_fraction` is the active-grasp threshold as a fraction of each trial's peak
     force; `min_rate` drops neurons whose mean rate over the active periods is at or
     below this (Hz), defaulting to the same MIN_RATE_HZ activity floor as the dPCA figure.

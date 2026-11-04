@@ -4,7 +4,7 @@
 Generic Poisson GLM encoding: cross-validated fit and pseudo-R2 goodness of fit.
 
 Fits a Poisson generalized linear model f ~ Poisson(exp(X.beta)) of a single response
-(a neuron's / channel's binned, smoothed firing rate) on a design matrix of behavioural
+(a neuron's / channel's binned firing rate) on a design matrix of behavioural
 covariates, and scores it with the deviance-based pseudo-R2 (Cameron & Windmeijer 1996)
 against a mean-only null model, cross-validated.  An optional predictor-count constraint
 selects a subset of predictors with a lasso (L1) selector before the Poisson fit.

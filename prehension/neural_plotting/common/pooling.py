@@ -50,7 +50,7 @@ from ...neural_processing.import_kilosorted import resolve_neural_nwb_path
 from ...neural_processing.common.spikes import (
     ALIGN_TIMEPOINT, GROUP_COLUMN, BEFORE, AFTER, BIN_WIDTH, FILTER_SIGMA,
     read_nwb_spikes_and_ttl, read_nwb_unit_depths, get_trial_data_spike, aligned_rate,
-    resolve_neuron_selection, fit_session_drift, drift_offset)
+    smooth_rate, resolve_neuron_selection, fit_session_drift, drift_offset)
 from ...neural_processing.common.population import MIN_RATE_HZ
 from .behaviour import load_timepoints_into_msession, get_timepoint, get_target_force
 
@@ -59,6 +59,7 @@ CAUSAL_SIGMA = 0.05        # s, SD of the causal half-gaussian rate filter (pool
 # pool_cross_correlations defaults
 PRE_LAG = 1              # s, cross-correlation lag explored before zero
 POST_LAG = 1             # s, cross-correlation lag explored after zero
+XCORR_FILTER_SIGMA = 0.0   # s, SD of the Gaussian rate smoothing; 0 -> unsmoothed binned rate
 FORCE_ACTIVE_FRACTION = 0.05   # active-grasp threshold, fraction of the trial's peak force
 MIN_CORE_BINS = 3          # skip a trial whose active-force period spans fewer bins
 
@@ -437,14 +438,15 @@ def _xcorr_neuron_worker(neuron_trial_spikes):
 
     `neuron_trial_spikes` is the neuron's spike-time array per usable trial (already
     windowed to the trial's extended grid).  Using the shared context, bins each
-    trial's spikes into a firing rate, symmetrically smooths it, cross-correlates it
-    with that trial's force over the active span, and averages the per-trial
-    correlation curves (nanmean).  Returns (xcorr_row (n_lags,), spike_count) with
-    spike_count the neuron's total spikes inside the active spans (for the mean-rate
-    activity filter).  Top-level and picklable so it runs under spawn (Windows).
+    trial's spikes into a firing rate, symmetrically smooths it when filter_sigma > 0
+    (smooth_rate; unsmoothed by default), cross-correlates it with that trial's force
+    over the active span, and averages the per-trial correlation curves (nanmean).
+    Returns (xcorr_row (n_lags,), spike_count) with spike_count the neuron's total spikes
+    inside the active spans (for the mean-rate activity filter).  Top-level and picklable
+    so it runs under spawn (Windows).
     """
     (trial_edges, trial_force_core, trial_t0, trial_ncore,
-     n_pre, n_post, freq, sigma_bins, dt) = _XCORR_CTX
+     n_pre, n_post, freq, filter_sigma, dt) = _XCORR_CTX
     n_lags = n_pre + n_post + 1
     xcorr_sum = np.zeros(n_lags)
     xcorr_count = np.zeros(n_lags)
@@ -454,7 +456,7 @@ def _xcorr_neuron_worker(neuron_trial_spikes):
         s = np.asarray(s)
         spike_count += int(np.sum((s >= t0) & (s < t0 + n_core * dt)))
         counts, _ = np.histogram(s, bins=edges)
-        rate = scipy.ndimage.gaussian_filter1d(counts * freq, sigma_bins)
+        rate = smooth_rate(counts * freq, filter_sigma, dt)
         xc = stats.lagged_crosscorrelation(rate, force_core, n_pre, n_post)
         valid = np.isfinite(xc)
         xcorr_sum[valid] += xc[valid]
@@ -465,7 +467,7 @@ def _xcorr_neuron_worker(neuron_trial_spikes):
 
 
 def pool_cross_correlations(server, processed_server, sessions, bin_width=BIN_WIDTH,
-                            filter_sigma=FILTER_SIGMA, pre_lag=PRE_LAG, post_lag=POST_LAG,
+                            filter_sigma=XCORR_FILTER_SIGMA, pre_lag=PRE_LAG, post_lag=POST_LAG,
                             force_fraction=FORCE_ACTIVE_FRACTION, only_good=False,
                             min_rate=MIN_RATE_HZ, use_threshold_crossings=False,
                             processes=1, drift_correct=True):
@@ -478,13 +480,14 @@ def pool_cross_correlations(server, processed_server, sessions, bin_width=BIN_WI
     seconds since the TTL pulse, the same frame as the spikes) with
     forces.load_summed_force_trace, and its continuous active-grasp span is found with
     forces.active_period_bounds (the stable-grasp threshold of
-    matching.process_and_align_data).  Each neuron's spike train is binned and
-    symmetrically smoothed into a firing rate; the rate is then cross-correlated with
-    the force over that active span for integer-bin lags in [-pre_lag, +post_lag]
-    (stats.lagged_crosscorrelation).  The neuron's rate window is widened by the lag
-    range so every lag is evaluated over the full active-grasp span (the lags adjust
-    the edges, not the correlation window).  Per neuron the per-trial correlation
-    curves are averaged (nanmean).
+    matching.process_and_align_data).  Each neuron's spike train is binned into a firing
+    rate, symmetrically Gaussian-smoothed (SD ``filter_sigma`` s) only when filter_sigma > 0
+    (the default XCORR_FILTER_SIGMA = 0 leaves it unsmoothed); the rate is then
+    cross-correlated with the force over that active span for integer-bin lags in
+    [-pre_lag, +post_lag] (stats.lagged_crosscorrelation).  The neuron's rate window is
+    widened by the lag range so every lag is evaluated over the full active-grasp span
+    (the lags adjust the edges, not the correlation window).  Per neuron the per-trial
+    correlation curves are averaged (nanmean).
 
     Within a session the per-neuron cross-correlations are independent, so they are
     farmed out to a multiprocessing.Pool of ``processes`` workers (one neuron per
@@ -523,7 +526,6 @@ def pool_cross_correlations(server, processed_server, sessions, bin_width=BIN_WI
     n_post = int(round(post_lag / dt))
     lag_times = np.arange(-n_pre, n_post + 1) * dt
     freq = 1.0 / dt
-    sigma_bins = filter_sigma / dt
 
     sessions_results = []
     for session in found:
@@ -598,7 +600,7 @@ def pool_cross_correlations(server, processed_server, sessions, bin_width=BIN_WI
         # neuron-independent per-trial context is shared through the pool initializer.
         # tqdm reports progress as each neuron finishes (imap yields in task order).
         ctx = (trial_edges, trial_force_core, trial_t0, trial_ncore,
-               n_pre, n_post, freq, sigma_bins, dt)
+               n_pre, n_post, freq, filter_sigma, dt)
         desc = 'x-corr {} ({} neurons)'.format(session, n_sel)
         if processes and processes > 1:
             with multiprocessing.Pool(processes=processes, initializer=_xcorr_pool_init,
