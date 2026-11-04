@@ -63,7 +63,7 @@ def figure_classification_depth(server, processed_server, sessions,
                                 causal_sigma=CAUSAL_SIGMA, avg_window=None,
                                 n_folds=N_FOLDS, shuffle_percentile=SHUFFLE_PERCENTILE,
                                 only_good=False, min_rate=MIN_RATE_HZ, processes=1,
-                                drift_correct=True, use_threshold_crossings=False, name=None,
+                                drift_correct=False, use_threshold_crossings=False, name=None,
                                 sustained_duration=SUSTAINED_DURATION_S,
                                 save=True, save_dir=None, seed=None):
     """Classify the condition (`group_column`) through time for the top and bottom depth groups.

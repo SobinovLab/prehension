@@ -356,7 +356,7 @@ def figure_cross_correlation(server, processed_server, sessions, bin_width=BIN_W
                              filter_sigma=XCORR_FILTER_SIGMA, pre_lag=PRE_LAG, post_lag=POST_LAG,
                              force_fraction=FORCE_ACTIVE_FRACTION, only_good=False,
                              min_rate=MIN_RATE_HZ, use_threshold_crossings=False,
-                             processes=1, drift_correct=True,
+                             processes=1, drift_correct=False,
                              name=None, save=True, save_dir=None):
     """Cross-correlate each neuron's rate with the summed grasp force, per session.
 

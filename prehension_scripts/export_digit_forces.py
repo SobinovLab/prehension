@@ -26,7 +26,7 @@ import time
 import matplotlib.pyplot as plt
 
 from prehension import preset
-from prehension import tools
+from prehension.tools import cmd_args
 from prehension.matching.export_digit_forces import export_digit_forces
 
 if __name__ == "__main__":
@@ -35,8 +35,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description=("Compare manually-labeled to the automatically-labeled forces"
                      " using sensor masks."))
-    tools.add_default_kwarguments(parser, {"server": current_preset["default_server"]})
-    tools.add_default_arguments(parser, ("sessions", "trials", "temp", "overwrite", "processes"))
+    cmd_args.add_default_kwarguments(parser, {"server": current_preset["default_server"]})
+    cmd_args.add_default_arguments(parser, ("sessions", "trials", "temp", "overwrite", "processes"))
 
     args = parser.parse_args(args=argv)
 

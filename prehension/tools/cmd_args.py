@@ -179,10 +179,9 @@ def add_default_arguments(parser, arguments):
 
     if 'drift_correct' in arguments:
         parser.add_argument(
-            '--no_drift_correction', dest='drift_correct', action='store_false',
-            help='Do not subtract each unit\'s linear session drift (rate trend across '
-                 'the session) before analysis/plotting. Drift correction is ON by '
-                 'default.')
+            '--drift_correction', dest='drift_correct', action='store_true',
+            help='Subtract each unit\'s linear session drift (rate trend across the '
+                 'session) before analysis/plotting. Drift correction is OFF by default.')
 
 
 def add_default_kwargument(parser, k, v):

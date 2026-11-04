@@ -26,15 +26,10 @@ import numpy as np
 import tqdm
 from reporting_pool import ReportingPool
 
-from .. import io_tools
 from .. import meta_session
-from .. import tools
-from ..tools import rs, ws
-
-DIGITS = tools.DIGITS
-SEGMENTS = tools.SEGMENTS
-UNCLAIMED_NAME = tools.UNCLAIMED_NAME
-UNCLAIMED_INDEX = tools.UNCLAIMED_INDEX
+from ..tools import io, forces, logs
+from ..tools.constants import DIGITS, SEGMENTS, UNCLAIMED_NAME
+from ..tools.logs import rs, ws
 
 
 def calculate_force_traces(
@@ -63,7 +58,7 @@ def calculate_force_traces(
             for ps_name in filtered_matrices.keys():
                 af += np.sum(
                     filtered_matrices[ps_name][itp],
-                    where=tools.get_matched_contact_frame_mask(
+                    where=forces.get_matched_contact_frame_mask(
                         d['exp'], matched_contacts[ps_name][atp], shp))
             auto_force_traces.append(af)
         total_auto_force_traces.append(auto_force_traces)
@@ -77,9 +72,9 @@ def export_forces(trial, mstruct):
     matched_contacts = {}
     segments_set = set()
     for ps_name in mstruct['ps_dic'].keys():
-        aligned_times, _ = io_tools.import_matrices(
+        aligned_times, _ = io.import_matrices(
             trial.aligned_ps_filenames[ps_name])
-        filtered_times_local, filtered_matrices[ps_name] = io_tools.import_matrices(
+        filtered_times_local, filtered_matrices[ps_name] = io.import_matrices(
             trial.filtered_ps_filenames[ps_name])
 
         if filtered_times is None:
@@ -142,15 +137,15 @@ def export_forces(trial, mstruct):
                     raise ValueError(
                         'Length of filtered time stamps does not match between sensors.')
 
-        matched_contacts[ps_name] = io_tools.import_matched_contacts(
+        matched_contacts[ps_name] = io.import_matched_contacts(
             trial.matched_contacts_filenames[ps_name])
 
     # DIGITS
     names, total_auto_force_traces = calculate_force_traces(
         trial, aligned_times, filtered_times, filtered_matrices, matched_contacts, DIGITS)
 
-    io_tools.export_csv(trial.digit_forces_filename,
-                        ['time'] + names, [filtered_times] + total_auto_force_traces.tolist())
+    io.export_csv(trial.digit_forces_filename,
+                  ['time'] + names, [filtered_times] + total_auto_force_traces.tolist())
 
     # plt.figure()
     # for name, taft in zip(names, total_auto_force_traces):
@@ -164,8 +159,8 @@ def export_forces(trial, mstruct):
     names, total_auto_force_traces = calculate_force_traces(
         trial, aligned_times, filtered_times, filtered_matrices, matched_contacts, SEGMENTS)
 
-    io_tools.export_csv(trial.segment_forces_filename,
-                        ['time'] + names, [filtered_times] + total_auto_force_traces.tolist())
+    io.export_csv(trial.segment_forces_filename,
+                  ['time'] + names, [filtered_times] + total_auto_force_traces.tolist())
 
 
 def export_digit_forces(preset, sessions, trials_sel, temp, overwrite, processes):
@@ -183,7 +178,7 @@ def export_digit_forces(preset, sessions, trials_sel, temp, overwrite, processes
     rserv = preset['default_server']
     pserv = preset['processed_server']
 
-    tools.logs.setup_logging(temp, sessions_dir=pserv)
+    logs.setup_logging(temp, sessions_dir=pserv)
 
     if not os.path.exists(rserv):
         raise ValueError('Server directory {} does not exist or is inaccessible.'.format(

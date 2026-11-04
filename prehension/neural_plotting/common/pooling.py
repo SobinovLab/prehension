@@ -222,14 +222,14 @@ def load_session_trials(server, processed_server, session, align_key=None,
 def pool_neurons(server, processed_server, sessions, align_key=ALIGN_TIMEPOINT,
                  group_column=GROUP_COLUMN, before=BEFORE, after=AFTER,
                  bin_width=BIN_WIDTH, filter_sigma=FILTER_SIGMA, only_good=False,
-                 use_threshold_crossings=False, drift_correct=True):
+                 use_threshold_crossings=False, drift_correct=False):
     """Pool selected neurons across sessions into one joint structure.
 
     For each session: load its neural NWB + behavioural meta, apply the session's
     meta_neural skip_ttl / recording, window+align spikes to align_key, and compute
     per-neuron force-group PETH averages (mean +/- SEM).  Selection is all units,
     or -- with only_good -- the session's meta_neural 'good_neurons'.  When
-    drift_correct (default True), a per-unit linear session drift (fit_session_drift)
+    drift_correct (default False), a per-unit linear session drift (fit_session_drift)
     is subtracted from every trial's rate first.  Sessions that lack neural data /
     meta / a matching pulse count are skipped with a warning.  With
     use_threshold_crossings the threshold-crossing product is read instead of the sorted
@@ -297,7 +297,7 @@ def pool_neurons(server, processed_server, sessions, align_key=ALIGN_TIMEPOINT,
 def pool_trials(server, processed_server, sessions, align_key=ALIGN_TIMEPOINT,
                 group_column=GROUP_COLUMN, before=BEFORE, after=AFTER, bin_width=BIN_WIDTH,
                 causal_sigma=CAUSAL_SIGMA, avg_window=None, only_good=False,
-                min_rate=MIN_RATE_HZ, use_threshold_crossings=False, drift_correct=True,
+                min_rate=MIN_RATE_HZ, use_threshold_crossings=False, drift_correct=False,
                 with_depths=False):
     """Build the per-session, per-trial activity tensors used for classification.
 
@@ -306,7 +306,7 @@ def pool_trials(server, processed_server, sessions, align_key=ALIGN_TIMEPOINT,
     averages, keeps the single-trial activity.  For every kept neuron and successful
     trial, the spikes in [tp - before, tp + after] are binned, turned into a firing
     rate, smoothed with a causal half-gaussian (SD `causal_sigma`) and square-rooted.
-    When drift_correct (default True), a per-unit linear session drift
+    When drift_correct (default False), a per-unit linear session drift
     (fit_session_drift) is subtracted from each trial's rate before the square root.
     When `avg_window` (s) is given, the activity is additionally averaged over a centred
     moving window of that width at each time bin.  Neurons are then kept if their mean
@@ -398,13 +398,13 @@ def pool_trials(server, processed_server, sessions, align_key=ALIGN_TIMEPOINT,
 
 
 def session_unit_rates(session_data, before=BEFORE, after=AFTER, bin_width=BIN_WIDTH,
-                       filter_sigma=FILTER_SIGMA, drift_correct=True):
+                       filter_sigma=FILTER_SIGMA, drift_correct=False):
     """Trial-averaged aligned firing rate of every selected unit in one session.
 
     ``session_data`` is load_session_trials' output with an align_key (so it has 'tps').
     For each unit and trial, the spikes around the trial's timepoint are turned into a
     Gaussian-smoothed rate (spikes.aligned_rate) on the shared [-before, after] grid; when
-    drift_correct (default True) the unit's linear session drift (fit_session_drift) is
+    drift_correct (default False) the unit's linear session drift (fit_session_drift) is
     subtracted.  The rates are then averaged over trials.  Returns (rates (n_units, n_bins) Hz,
     bin_centers (n_bins,) s).
     """
@@ -470,7 +470,7 @@ def pool_cross_correlations(server, processed_server, sessions, bin_width=BIN_WI
                             filter_sigma=XCORR_FILTER_SIGMA, pre_lag=PRE_LAG, post_lag=POST_LAG,
                             force_fraction=FORCE_ACTIVE_FRACTION, only_good=False,
                             min_rate=MIN_RATE_HZ, use_threshold_crossings=False,
-                            processes=1, drift_correct=True):
+                            processes=1, drift_correct=False):
     """Cross-correlate each neuron's rate with the summed grasp force, per session.
 
     Mirrors pool_neurons / pool_trials for the session handling (probe type, skip_ttl,

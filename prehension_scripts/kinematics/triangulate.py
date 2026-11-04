@@ -25,7 +25,7 @@ import time
 
 from prehension import preset
 from prehension.tools import cmd_args
-from prehension.kinematics.triangulate import run_triangulate
+from prehension.kinematics.ncams_3d import run_triangulate
 from prehension.tools.logs import rs
 
 
@@ -55,7 +55,7 @@ if __name__ == '__main__':
     start_time = time.time()
     run_triangulate(
         args.server, args.sessions, args.trials, args.temp, args.processes,
-        args.overwrite, args.threshold, args.do_triangulate)
+        args.overwrite, args.threshold, args.do_triangulate, current_preset)
 
     rs('Program took {}.'.format(
         datetime.timedelta(seconds=time.time() - start_time)))

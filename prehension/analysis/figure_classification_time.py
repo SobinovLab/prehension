@@ -120,7 +120,7 @@ def classify_sessions_data(sessions_data, bin_centers, n_folds, shuffle_percenti
 def _pool_and_classify(server, processed_server, sessions, align_timepoint, group_column,
                        before, after, bin_width, causal_sigma, avg_window, n_folds,
                        shuffle_percentile, only_good, min_rate, processes, seed,
-                       drift_correct=True, use_threshold_crossings=False):
+                       drift_correct=False, use_threshold_crossings=False):
     """Pool one set of sessions and classify it per session and as a pooled pseudo-population.
 
     Runs the full pipeline for a single session set: pool_trials -> classify_sessions_data.
@@ -168,7 +168,7 @@ def figure_classification_time(server, processed_server, sessions, sessions2=Non
                                causal_sigma=CAUSAL_SIGMA, avg_window=None,
                                n_folds=N_FOLDS, shuffle_percentile=SHUFFLE_PERCENTILE,
                                only_good=False, min_rate=MIN_RATE_HZ, processes=1,
-                               drift_correct=True, use_threshold_crossings=False,
+                               drift_correct=False, use_threshold_crossings=False,
                                sessions_label=None, sessions2_label=None, name=None,
                                sustained_duration=SUSTAINED_DURATION_S,
                                save=True, save_dir=None, seed=None):

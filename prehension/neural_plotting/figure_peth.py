@@ -274,7 +274,7 @@ def plot_perievent_histograms(server, processed_server, session, probe_type,
                               bin_width=BIN_WIDTH, filter_sigma=FILTER_SIGMA,
                               skip_ttl=None, skip_ttl_last=None, recording=None,
                               only_good=False, min_rate=None, modulation_alpha=None,
-                              drift_correct=True, use_threshold_crossings=False,
+                              drift_correct=False, use_threshold_crossings=False,
                               save=True, save_dir=None):
     """Plot PETH traces for one session from its NWB and prehension meta.
 
@@ -320,7 +320,7 @@ def plot_perievent_histograms(server, processed_server, session, probe_type,
             (Recording1, Recording2, ...), passed to NeuralConfig. The NWB is
             per-session, so this does not change what is read; kept for a uniform
             interface with the processing pipeline. None -> probe default.
-        drift_correct {bool} --- When True (default), subtract each unit's linear
+        drift_correct {bool} --- When True (default False), subtract each unit's linear
             session drift (fit_session_drift: rate trend across the session's TTL
             windows) from every trial's rate before filtering/plotting, so slow
             across-session drift is not read as condition structure.

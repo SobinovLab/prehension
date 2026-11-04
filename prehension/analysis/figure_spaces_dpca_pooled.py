@@ -54,7 +54,7 @@ def figure_spaces_dpca_pooled(server, processed_server, sessions,
                               before=BEFORE, after=AFTER, bin_width=BIN_WIDTH,
                               filter_sigma=FILTER_SIGMA, only_good=False,
                               min_rate=MIN_RATE_HZ, n_components=N_COMPONENTS,
-                              drift_correct=True, use_threshold_crossings=False,
+                              drift_correct=False, use_threshold_crossings=False,
                               name=None, save=True, save_dir=None):
     """Pool neurons across sessions, run demixed PCA on their per-condition averages,
     print the marginalization variance, and plot the matlab_dpca summary figure and

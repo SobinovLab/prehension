@@ -27,7 +27,7 @@ import time
 
 from prehension import preset
 from prehension.tools import cmd_args
-from prehension.kinematics.ncams_3d import analyze_videos
+from prehension.kinematics.ncams_3d_dlc import analyze_videos
 from prehension.tools.logs import rs
 
 
@@ -59,6 +59,6 @@ if __name__ == '__main__':
     start_time = time.time()
 
     analyze_videos(args.server, args.sessions, args.trials, args.temp, args.overwrite,
-                   args.dlc_config_path, args.analyze, args.make_videos)
+                   args.dlc_config_path, args.analyze, args.make_videos, current_preset)
     rs('Program took {}.'.format(
         datetime.timedelta(seconds=time.time() - start_time)))

@@ -7,10 +7,9 @@ import numpy as np
 import tqdm
 from reporting_pool import ReportingPool
 
-from .. import io_tools
 from .. import meta_session
-from .. import tools
-from ..tools import rs, ws
+from ..tools import io, logs
+from ..tools.logs import rs, ws
 
 
 def ignore_dof_check(s):
@@ -19,7 +18,7 @@ def ignore_dof_check(s):
 
 
 def calculate_optimal_time(trial, mdof, optimal_frames, i_trial):
-    column_names, values = io_tools.import_csv(trial.post_kinematic_filename_csv)
+    column_names, values = io.import_csv(trial.post_kinematic_filename_csv)
     ja_times = values[column_names.index('time')]
     dof_names = []
     dofs = []
@@ -31,7 +30,7 @@ def calculate_optimal_time(trial, mdof, optimal_frames, i_trial):
     # load pressure sensors
     ps_matrices_reduced_all = []
     for ps_filename in trial.get_post_ps_filenames().values():
-        _, ps_matrices = io_tools.import_matrices(ps_filename)
+        _, ps_matrices = io.import_matrices(ps_filename)
         ps_matrices_reduced_all.append(np.sum(ps_matrices, axis=(1, 2)))
 
     # finding best sensor optimization period
@@ -76,7 +75,7 @@ def find_optimal_frames(preset, sessions, trials_sel, temp, processes, overwrite
     rserv = preset['default_server']
     pserv = preset['processed_server']
 
-    tools.logs.setup_logging(temp, sessions_dir=pserv)
+    logs.setup_logging(temp, sessions_dir=pserv)
 
     if not os.path.exists(rserv):
         raise ValueError('Server directory {} does not exist or is inaccessible.'.format(

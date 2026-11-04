@@ -465,7 +465,7 @@ def _draw_parameter_figure(session, mods, tps, panels, mobject, column, save_dir
 
 def figure_umap(server, processed_server, sessions, modalities=MODALITIES, timepoints=TIMEPOINTS,
                 group_column=GROUP_COLUMN, window=NEURAL_WINDOW_S, n_neighbors=UMAP_N_NEIGHBORS,
-                min_dist=UMAP_MIN_DIST, use_threshold_crossings=False, drift_correct=True,
+                min_dist=UMAP_MIN_DIST, use_threshold_crossings=False, drift_correct=False,
                 min_trials=MIN_TRIALS, save=True):
     """Compute and plot per-session UMAP embeddings for each modality and timepoint.
 

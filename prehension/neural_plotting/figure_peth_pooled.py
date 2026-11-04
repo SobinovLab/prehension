@@ -96,7 +96,7 @@ def plot_perievent_histograms_pooled(server, processed_server, sessions,
                                      align_timepoint=ALIGN_TIMEPOINT,
                                      group_column=GROUP_COLUMN, before=BEFORE, after=AFTER,
                                      bin_width=BIN_WIDTH, filter_sigma=FILTER_SIGMA,
-                                     only_good=False, min_rate=None, drift_correct=True,
+                                     only_good=False, min_rate=None, drift_correct=False,
                                      use_threshold_crossings=False,
                                      name=None, save=True, save_dir=None):
     """Pool the selected neurons across `sessions` and plot them on one figure.

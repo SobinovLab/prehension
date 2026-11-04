@@ -3,9 +3,11 @@ import argparse
 import datetime
 import time
 
+import matplotlib.pyplot as plt
+
 from prehension import preset
-from prehension import tools
-from prehension.validation import compare_digit_forces
+from prehension.tools import cmd_args
+from prehension.validation.compare_digit_forces import compare_digit_forces
 
 
 if __name__ == '__main__':
@@ -14,9 +16,9 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(
         description=('Compare manually-labeled to the automatically-labeled digit forces.'))
-    tools.add_default_kwarguments(
+    cmd_args.add_default_kwarguments(
         parser, {'server': current_preset['default_server']})
-    tools.add_default_arguments(
+    cmd_args.add_default_arguments(
         parser, ('sessions', 'trials', 'temp', 'make_plots'))
 
     parser.add_argument(

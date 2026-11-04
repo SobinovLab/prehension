@@ -509,7 +509,7 @@ def _load_alignment_signal(trial, signal, joint_group='all'):
 
 def pool_alignment_trials(server, processed_server, session, signals, bin_width=None,
                           filter_sigma=FILTER_SIGMA, use_threshold_crossings=False,
-                          period=PERIOD_ALL, drift_correct=True, joint_group='all'):
+                          period=PERIOD_ALL, drift_correct=False, joint_group='all'):
     """Per-trial (neural rate X, concatenated behaviour Y) segments for a session, shared bins.
 
     Mirrors analysis.encoding._pool_encoding_trials / analysis.decoding.pool_decoding_trials:
@@ -733,7 +733,7 @@ def _resolve_comparisons(comparisons):
 
 
 def run_alignment(server, processed_server, sessions, comparisons=None, methods=METHODS,
-                  bin_width=None, use_threshold_crossings=False, drift_correct=True,
+                  bin_width=None, use_threshold_crossings=False, drift_correct=False,
                   block_standardize=True, block_whiten=False, block_weights=None, n_pcs=None,
                   n_pcs_y=None, null='auto', n_null=200, seed=None, overwrite=False,
                   method_kwargs=None, joint_group=DEFAULT_JOINT_GROUP):

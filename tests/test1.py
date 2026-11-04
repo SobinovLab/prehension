@@ -13,7 +13,7 @@ parentdir = os.path.dirname(currentdir)
 print(f'Adding {parentdir} to path')
 sys.path.insert(0, parentdir)
 
-from prehension import io_tools
+from prehension.tools import io
 
 
 def main():

@@ -50,7 +50,7 @@ def figure_spaces_pooled(server, processed_server, sessions,
                          align_timepoint=ALIGN_TIMEPOINT, group_column=GROUP_COLUMN,
                          before=BEFORE, after=AFTER, bin_width=BIN_WIDTH,
                          filter_sigma=FILTER_SIGMA, only_good=False,
-                         min_rate=MIN_RATE_HZ, n_pcs=N_PCS, drift_correct=True,
+                         min_rate=MIN_RATE_HZ, n_pcs=N_PCS, drift_correct=False,
                          use_threshold_crossings=False,
                          name=None, save=True, save_dir=None):
     """Pool neurons across sessions, PCA their per-condition averages, and plot the spaces.

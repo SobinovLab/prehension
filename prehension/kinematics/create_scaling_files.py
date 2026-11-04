@@ -31,7 +31,9 @@ import scipy.signal
 from .. import meta_session
 from ..tools import logs
 from ..tools import io
+from ..tools import misc
 from ..tools import opensim_io
+from ..tools import plotting
 from . import inverse_kinematics
 from ..tools.materialsio_colors import materialsio_colors as micolors
 from ..tools.logs import rs, ws
@@ -101,13 +103,13 @@ def fill_nans(v):
 
 def prepare_scaling_files(trial, session, mstruct, period):
     # load trc
-    bodyparts, _, times, points, rate, units = io_tools.import_trc(
+    bodyparts, _, times, points, rate, units = opensim_io.import_trc(
         trial.markers_3D_filename_trc)
     times = np.array(times)
     points = np.array(points)
 
     # find ps markers, doesn't matter if left or right in this case
-    marker_name_dict = io_tools.dic_from_csv(
+    marker_name_dict = io.dic_from_csv(
         os.path.join(os.path.split(mstruct['opensim_model'])[0], 'marker_meta.csv'),
         'sDlcMarker', 'sOpenSimMarker')
     ps_osim_markers = []
@@ -160,32 +162,32 @@ def prepare_scaling_files(trial, session, mstruct, period):
     ax.plot(times, nbp_visible, 'k')
     ax.set_ylim(ymin=0, ymax=nbp_total+1)
     ax.set_ylabel('# visible markers')
-    tools.actual_vline(ax, period[0], color=micolors['red'][600])
-    tools.actual_vline(ax, period[1], color=micolors['red'][600])
+    plotting.actual_vline(ax, period[0], color=micolors['red'][600])
+    plotting.actual_vline(ax, period[1], color=micolors['red'][600])
 
     ax2 = plt.subplot(yn_subplots, xn_subplots, 2, sharex=ax)
     ax2.plot(times, bp_velocities)
     ax2.set_ylim(ymin=0)
     ax2.set_ylabel('Speed, m/s')
-    tools.actual_vline(ax2, period[0], color=micolors['red'][600])
-    tools.actual_vline(ax2, period[1], color=micolors['red'][600])
+    plotting.actual_vline(ax2, period[0], color=micolors['red'][600])
+    plotting.actual_vline(ax2, period[1], color=micolors['red'][600])
 
     ax3 = plt.subplot(yn_subplots, xn_subplots, 3, sharex=ax)
     ax3.plot(times, bp_weights)
     ax3.set_ylim([0, 1.01])
     ax3.set_ylabel('Individual marker\nweights, nu')
-    tools.actual_vline(ax3, period[0], color=micolors['red'][600])
-    tools.actual_vline(ax3, period[1], color=micolors['red'][600])
+    plotting.actual_vline(ax3, period[0], color=micolors['red'][600])
+    plotting.actual_vline(ax3, period[1], color=micolors['red'][600])
 
     ax4 = plt.subplot(yn_subplots, xn_subplots, 4, sharex=ax)
     ax4.plot(times, bp_score, 'k')
     ax4.plot(times, bp_score_smoothed, 'k--')
     ax4.set_ylim([0, 1.01])
     ax4.set_ylabel('Marker instability\nscore, nu')
-    tools.actual_vline(ax4, period[0], color=micolors['red'][600])
-    tools.actual_vline(ax4, period[1], color=micolors['red'][600])
-    tools.actual_vline(ax4, bs_period[0], color=micolors['purple'][600], linestyle='--')
-    tools.actual_vline(ax4, bs_period[1], color=micolors['purple'][600], linestyle='--')
+    plotting.actual_vline(ax4, period[0], color=micolors['red'][600])
+    plotting.actual_vline(ax4, period[1], color=micolors['red'][600])
+    plotting.actual_vline(ax4, bs_period[0], color=micolors['purple'][600], linestyle='--')
+    plotting.actual_vline(ax4, bs_period[1], color=micolors['purple'][600], linestyle='--')
 
     ax.set_xlim([times[0], times[-1]])
     ax.set_xlabel('Time, s')
@@ -197,8 +199,8 @@ def prepare_scaling_files(trial, session, mstruct, period):
                 points[:, ibp, ixyz], kernel_size=int(np.ceil(rate * filter_window)))
 
     # take a subset of frames based on `times'
-    start_frame = tools.find_first(times >= period[0])
-    end_frame = tools.find_last(times <= period[1])
+    start_frame = misc.find_first(times >= period[0])
+    end_frame = misc.find_last(times <= period[1])
     rs('Found start frame {} and end frame {}.'.format(start_frame, end_frame))
     points = points[start_frame:end_frame+1]
     # decided not to, since having a ps marker is a nice reference location
@@ -229,7 +231,7 @@ def prepare_scaling_files(trial, session, mstruct, period):
         rs('\t{}: {}'.format(
             smg, ', '.join(m for m in markers if m in bodyparts)))
     # save trc
-    io_tools.export_trc(
+    opensim_io.export_trc(
         trial.scaling_markers_3D_filename_trc, bodyparts, points.tolist(), rate, units=units)
 
     # create IK file
@@ -252,7 +254,7 @@ def prepare_scaling_files(trial, session, mstruct, period):
 
 def transfer_position_to_model(trial, mstruct, mdof):
     # load joint angle trace
-    dof_names, _, dofs = io_tools.import_mot(trial.scaling_kinematic_filename)
+    dof_names, _, dofs = opensim_io.import_mot(trial.scaling_kinematic_filename)
 
     # find median posture
     median_positions = {}

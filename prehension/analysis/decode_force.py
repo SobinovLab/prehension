@@ -256,7 +256,7 @@ def _draw_metrics_figure(session, real_metrics, shuf_metrics, force_range, metho
 
 def decode_force(server, processed_server, sessions, method=DEFAULT_METHOD, n_folds=5,
                  n_pcs=None, wiener_history=DEFAULT_WIENER_HISTORY_S, bin_width=None,
-                 use_threshold_crossings=False, period=DEFAULT_PERIOD, drift_correct=True,
+                 use_threshold_crossings=False, period=DEFAULT_PERIOD, drift_correct=False,
                  successful_only=True, seed=None, max_trace_trials=MAX_TRACE_TRIALS, save=True):
     """Cross-validated Wiener / Kalman decoding of the total grasp force per session, with figures.
 

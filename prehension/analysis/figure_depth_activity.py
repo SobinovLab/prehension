@@ -129,7 +129,7 @@ def figure_depth_activity(server, processed_server, session, align_timepoint=ALI
                           before=BEFORE, after=AFTER, bin_width=BIN_WIDTH,
                           filter_sigma=FILTER_SIGMA, n_depth_bins=N_DEPTH_BINS,
                           stack_by_depth=False, only_good=False, min_rate=None,
-                          drift_correct=True, use_threshold_crossings=False, save=True,
+                          drift_correct=False, use_threshold_crossings=False, save=True,
                           save_dir=None):
     """Plot one session's aligned, trial-averaged activity binned by unit depth.
 
@@ -149,7 +149,7 @@ def figure_depth_activity(server, processed_server, session, align_timepoint=ALI
         min_rate {float} --- Optional activity threshold (Hz): drop units whose mean
             trial-averaged rate is at or below this. None -> meta_neural.json 'min_rate'
             if present, else no filter.
-        drift_correct {bool} --- Subtract each unit's linear session drift (default True).
+        drift_correct {bool} --- Subtract each unit's linear session drift (default False).
         use_threshold_crossings {bool} --- Read the threshold-crossing product instead
             of the sorted neural.nwb.
         save {bool} --- Save the figure (default True) into

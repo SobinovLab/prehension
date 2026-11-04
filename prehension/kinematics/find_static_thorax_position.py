@@ -29,7 +29,7 @@ from reporting_pool import ReportingPool
 
 from .. import meta_session
 from ..tools import logs
-from ..tools import io
+from ..tools import opensim_io
 from ..tools.logs import rs, ws
 from ..tools.constants import THORAX_DOF_NAMES
 
@@ -37,7 +37,7 @@ from . import inverse_kinematics
 
 
 def get_median_thorax_position(trial, thorax_dof_names, median_positions, i_trial):
-    dof_names, _, dofs = io.import_mot(trial.base_kinematic_filename)
+    dof_names, _, dofs = opensim_io.import_mot(trial.base_kinematic_filename)
 
     for i_dof, dof_name in enumerate(thorax_dof_names):
         median_positions[i_trial][i_dof] = np.nanmedian(dofs[dof_names.index(dof_name)])

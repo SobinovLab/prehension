@@ -10,10 +10,9 @@ import scipy
 import scipy.stats
 import tqdm
 
-from .. import io_tools
 from .. import meta_session
-from .. import tools
-from ..tools import rs, ws
+from ..tools import io, logs, plotting
+from ..tools.logs import rs, ws
 
 SEGMENT_DIGIT_GROUPS = {
     'thumb': lambda v: re.search('[RL]A[0-9][MPD]1_.*', v),
@@ -30,9 +29,9 @@ def calculate_digit_forces(mstruct, trial):
     matched_contacts = {}
     segments_set = set()
     for ps_name in mstruct['ps_dic'].keys():
-        ps_times, ps_matrices[ps_name] = io_tools.import_matrices(
+        ps_times, ps_matrices[ps_name] = io.import_matrices(
             trial.get_post_ps_filenames()[ps_name])
-        matched_contacts[ps_name] = io_tools.import_matched_contacts(
+        matched_contacts[ps_name] = io.import_matched_contacts(
             trial.matched_contacts_filenames[ps_name])
         for mc in matched_contacts[ps_name]:
             segments_set = segments_set.union(list(mc.keys()))
@@ -91,7 +90,7 @@ def calculate_digit_forces(mstruct, trial):
 
     # assuming time is the same
     # load validation
-    v_segnames, v_vals = io_tools.import_csv(trial.manually_labelled_filename)
+    v_segnames, v_vals = io.import_csv(trial.manually_labelled_filename)
     timeindex = v_segnames.index('time')
     v_times = v_vals[timeindex]
     del v_vals[timeindex]
@@ -197,7 +196,7 @@ def compare_digit_forces(preset, sessions, trials_sel, temp, find_good, make_plo
     rserv = preset['default_server']
     pserv = preset['processed_server']
 
-    tools.logs.setup_logging(temp, sessions_dir=pserv)
+    logs.setup_logging(temp, sessions_dir=pserv)
 
     if not os.path.exists(rserv):
         raise ValueError('Server directory {} does not exist or is inaccessible.'.format(
@@ -394,7 +393,7 @@ def compare_digit_forces(preset, sessions, trials_sel, temp, find_good, make_plo
         data = sum([[np.mean(list(trial.differences[dm].values())) for trial in trials]
                     for trials in trials_by_session.values()], [])
         ax.hist(data, color='k', bins=30)
-        tools.actual_vline(ax, np.median(data), color='r')
+        plotting.actual_vline(ax, np.median(data), color='r')
         rs('{} median {} {}.'.format(dm, np.median(data), trials[0].difference_units[dm]))
         ax.set_xlim(left=0)
         ax.set_xlabel('{}, {}'.format(dm, trials[0].difference_units[dm]))

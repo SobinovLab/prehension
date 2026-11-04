@@ -105,7 +105,7 @@ def _load_decode_target(trial, target):
 
 def pool_decoding_trials(server, processed_server, session, target, bin_width=None,
                          filter_sigma=FILTER_SIGMA, use_threshold_crossings=False,
-                         period=PERIOD_ALL, drift_correct=True, successful_only=True):
+                         period=PERIOD_ALL, drift_correct=False, successful_only=True):
     """Per-trial (neural rate, target signal) segments for a session, on a shared bin grid.
 
     Mirrors analysis.encoding._pool_encoding_trials but with the decoding roles: the neural
@@ -257,7 +257,8 @@ def _draw_decoding_figure(session, targets, results, save_dir, use_threshold_cro
 
 def decode_targets(server, processed_server, sessions, targets=DECODE_TARGETS, n_folds=5,
                    bin_width=None, use_threshold_crossings=False, period=None,
-                   drift_correct=True, seed=None, max_scatter_points=MAX_SCATTER_POINTS, save=True):
+                   drift_correct=False, seed=None, max_scatter_points=MAX_SCATTER_POINTS,
+                   save=True):
     """Kalman-decode each target through time per session and plot the performance scatters.
 
     For every session (empty `sessions` -> all under processed_server) and target

@@ -4,7 +4,7 @@ import datetime
 import time
 
 from prehension import preset
-from prehension import tools
+from prehension.tools import cmd_args
 from prehension.matching.find_optimal_frames import find_optimal_frames
 
 
@@ -13,9 +13,9 @@ if __name__ == '__main__':
 
     parser = argparse.ArgumentParser(
         description=('Find optimal frames that represent a static grasping posture.'))
-    tools.add_default_kwarguments(
+    cmd_args.add_default_kwarguments(
         parser, {'server': current_preset['default_server']})
-    tools.add_default_arguments(
+    cmd_args.add_default_arguments(
         parser, ('sessions', 'trials', 'temp', 'processes', 'overwrite'))
 
     args = parser.parse_args(args=argv)
