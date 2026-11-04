@@ -125,6 +125,79 @@ def get_matched_contact_frame_mask(exp, mcf, frame_size):
     return frame_mask
 
 
+def matched_contacts_group_map(mcf, frame_size, groups=constants.DIGITS):
+    '''Per-sensel group index (e.g. digit) of one frame of matched contacts.
+
+    Every sensel matched to a hand segment gets the index (in ``groups``) of the first group
+    whose expression matches the segment name; a sensel matched to several groups keeps the
+    last one, as in load_forces.  Unmatched sensels get the index of the unclaimed group
+    (constants.UNCLAIMED_NAME) when ``groups`` has one, -1 otherwise.
+
+    Arguments:
+        mcf {dict} -- one frame of io.import_matched_contacts: segment -> [(row, col, dist)].
+        frame_size {(int, int)} -- shape of the pressure-sensor matrix.
+    Keyword Arguments:
+        groups {dict} -- name -> {'exp': callable}, e.g. constants.DIGITS or SEGMENTS.
+    Returns:
+        group_map {ndarray of int, frame_size}
+    '''
+    names = list(groups.keys())
+    unclaimed = names.index(constants.UNCLAIMED_NAME) if constants.UNCLAIMED_NAME in names else -1
+    group_map = np.full(frame_size, unclaimed, dtype=int)
+    for i_group, (name, group) in enumerate(groups.items()):
+        if name == constants.UNCLAIMED_NAME:
+            continue
+        group_map[get_matched_contact_frame_mask(group['exp'], mcf, frame_size)] = i_group
+    return group_map
+
+
+def matched_contacts_group_maps(matched_contacts, frame_size, groups=constants.DIGITS):
+    '''matched_contacts_group_map for every frame: ndarray NFrames X frame_size of int.'''
+    return np.array([matched_contacts_group_map(mcf, frame_size, groups=groups)
+                     for mcf in matched_contacts], dtype=int).reshape(
+                         (len(matched_contacts),) + tuple(frame_size))
+
+
+def group_force_traces(ps_matrices, group_maps, groups=constants.DIGITS):
+    '''Force traces per group (e.g. digit), summed over sensels and pressure sensors.
+
+    The pressure-sensor matrices and the group maps of each sensor have to be on the same
+    time base (e.g. the aligned sensors and their matched contacts).  The unclaimed group is
+    left out, as in export_digit_forces.
+
+    Arguments:
+        ps_matrices {dict} -- sensor name -> matrices NFrames X rows X cols.
+        group_maps {dict} -- sensor name -> matched_contacts_group_maps of that sensor.
+    Returns a tuple of:
+        names {list of str} -- group names.
+        traces {ndarray NGroups X NFrames}
+    '''
+    names = []
+    traces = []
+    for i_group, name in enumerate(groups.keys()):
+        if name == constants.UNCLAIMED_NAME:
+            continue
+        trace = 0
+        for ps_name, matrices in ps_matrices.items():
+            trace = trace + np.sum(np.asarray(matrices) * (group_maps[ps_name] == i_group),
+                                   axis=(1, 2))
+        names.append(name)
+        traces.append(trace)
+    return names, np.array(traces, dtype=float)
+
+
+def load_digit_forces(trial):
+    '''Digit force traces exported by export_digit_forces (trial.digit_forces_filename).
+
+    Returns a tuple of:
+        times {ndarray} -- seconds since the trial's TTL pulse (filtered sensor time base).
+        names {list of str} -- digit names.
+        traces {ndarray NDigits X NTimes}
+    '''
+    times, names, values = io.import_timed_csv(trial.digit_forces_filename)
+    return np.asarray(times, dtype=float), names, np.array(values, dtype=float)
+
+
 def load_maps(trial):
     if os.path.exists(trial.lps_map_filename):
         lps_digit_mask = np.array(

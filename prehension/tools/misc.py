@@ -20,6 +20,7 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 import re
+import math
 import datetime
 
 import numpy as np
@@ -112,6 +113,37 @@ def concat_arrays(arrays):
     if not present:
         return None
     return np.concatenate(present)
+
+
+def nearest_indices(reference, values, tol=None):
+    '''Index of the nearest ``reference`` entry for every entry of ``values``.
+
+    ``reference`` is a sorted 1-D numeric array (e.g. the timestamps of a stream) and
+    ``values`` a scalar or 1-D array in the same units (e.g. the times to look up).  When
+    ``tol`` is given, values farther than ``tol`` from their nearest reference get -1, so a
+    lookup outside a stream's range does not silently clamp to its first/last sample.
+    Returns an int array shaped like ``values`` (all -1 when ``reference`` is empty).
+    '''
+    values = np.atleast_1d(np.asarray(values, dtype=float))
+    reference = np.asarray(reference, dtype=float)
+    if reference.size == 0:
+        return -np.ones(values.shape, dtype=int)
+    idx = np.searchsorted(reference, values)
+    idx_hi = np.clip(idx, 0, len(reference) - 1)
+    idx_lo = np.clip(idx - 1, 0, len(reference) - 1)
+    use_lo = np.abs(values - reference[idx_lo]) <= np.abs(reference[idx_hi] - values)
+    nearest = np.where(use_lo, idx_lo, idx_hi)
+    if tol is not None:
+        nearest[np.abs(reference[nearest] - values) > tol] = -1
+    return nearest
+
+
+def sampling_period(times):
+    '''Median spacing of a timestamp array, or NaN when it has fewer than two samples.'''
+    times = np.asarray(times, dtype=float)
+    if times.size < 2:
+        return math.nan
+    return float(np.median(np.diff(times)))
 
 
 def unmatched_mask(values, reference, tol):

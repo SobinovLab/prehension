@@ -252,6 +252,69 @@ def crop_video(ivp, ovp, frame_start, frame_end):
     cap.release()
 
 
+class VideoFrameReader:
+    '''Reads frames of a video by index, cheaply when the indices are (nearly) sequential.
+
+    Seeking with cv2 is slow and not always frame-accurate, so a request for the next frame
+    (or one a few frames ahead) is served by reading/grabbing forward, the same frame twice
+    from a cache, and only a jump triggers a seek.
+    '''
+    def __init__(self, filename, max_grab=10):
+        if not os.path.isfile(filename):
+            raise ValueError('Video {} does not exist.'.format(filename))
+        self.filename = filename
+        self.max_grab = max_grab  # largest forward gap bridged by grabbing instead of seeking
+        self.cap = cv2.VideoCapture(filename)
+        self.num_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        self.fps = self.cap.get(cv2.CAP_PROP_FPS)
+        self.size = (int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                     int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))  # width, height
+
+        # technical variables
+        self._i_next = 0  # index of the frame the next cap.read() returns, None if unknown
+        self._i_cached = None
+        self._cached = None
+
+    def get_frame(self, i_frame):
+        '''RGB frame #i_frame (0-based), or None if it is out of range or cannot be read.'''
+        i_frame = int(i_frame)
+        if i_frame < 0 or i_frame >= self.num_frames:
+            return None
+        if i_frame == self._i_cached:
+            return self._cached
+
+        if self._i_next is not None and 0 <= i_frame - self._i_next <= self.max_grab:
+            for _ in range(i_frame - self._i_next):
+                self.cap.grab()
+        else:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, i_frame)
+
+        fe, frame = self.cap.read()
+        if not fe:
+            ws('Could not read the frame #{} from {}.'.format(i_frame, self.filename))
+            self._i_next = None
+            return None
+        self._i_next = i_frame + 1
+        self._i_cached = i_frame
+        self._cached = frame[..., ::-1].copy()
+        return self._cached
+
+    def release(self):
+        self.cap.release()
+
+
+def open_video_writer(filename, fps, size, fourcc='mp4v'):
+    '''Opens a cv2.VideoWriter for BGR frames of ``size`` (width, height), creating the dir.'''
+    dirname = os.path.dirname(filename)
+    if len(dirname) > 0:
+        os.makedirs(dirname, exist_ok=True)
+    writer = cv2.VideoWriter(filename, cv2.VideoWriter_fourcc(*fourcc), fps,
+                             (int(size[0]), int(size[1])))
+    if not writer.isOpened():
+        raise ValueError('Could not open video {} for writing.'.format(filename))
+    return writer
+
+
 class VideoViewInterface:
     def __init__(self, fig, videoarea, filenames, run_setup=False):
         self.fig = fig

@@ -240,6 +240,17 @@ class TrialInfo():
         self.mujoco_video = os.path.join(
             mstruct['mujoco_videos_dir'], trial_name + '.mp4')
 
+        # four-panel overview video (camera, MuJoCo, pressure sensors, digit forces)
+        self.overview_video = os.path.join(
+            mstruct['trial_overview_videos_dir'], trial_name + '.mp4')
+
+        # JARVIS camera calibrations (session-wide, as in predict_points_jarvis)
+        self.jarvis_calibration_filemasks = {
+            k: (os.path.join(mstruct['calibration'], 'calib_*{}.yaml'.format(k))
+                if mstruct['calibration'] is not None else None)
+            for k in mstruct['cameras'].keys()
+        }
+
     # IMAGES
     def do_images_dirs_files_exist(self):
         for d in self.images_dirnames.values():
@@ -345,6 +356,13 @@ class TrialInfo():
         '''Will clean 2D marker files'''
         for fname in self.get_2d_marker_video_filenames().values():
             os.remove(fname)
+
+    # JARVIS CALIBRATIONS
+    def get_jarvis_calibration_filenames(self):
+        return {
+            k: TrialInfo.get_2d_filename(v) if v is not None else None
+            for k, v in self.jarvis_calibration_filemasks.items()
+        }
 
     # 3D MARKERS
     def do_3d_files_exist(self):

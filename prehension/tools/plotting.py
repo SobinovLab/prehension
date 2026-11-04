@@ -191,6 +191,106 @@ def xy_numsubplots(numsubplots):
     return xn_subplots, yn_subplots
 
 
+def grid_axes_rects(width_ratios, height_ratios, margins=(0, 0, 0, 0), spacing=(0, 0)):
+    '''Figure-fraction rectangles of a grid of panels with relative column/row sizes.
+
+    Arguments:
+        width_ratios {list of float} -- relative widths of the columns, left to right.
+        height_ratios {list of float} -- relative heights of the rows, top to bottom.
+    Keyword Arguments:
+        margins {4 floats} -- (left, bottom, right, top) figure margins, figure fractions.
+        spacing {2 floats} -- (horizontal, vertical) gaps between panels, figure fractions.
+    Returns:
+        rects {list [NRows][NCols] of [left, bottom, width, height]} -- row 0 is the top one;
+            ready for fig.add_axes.
+    '''
+    width_ratios = np.asarray(width_ratios, dtype=float)
+    height_ratios = np.asarray(height_ratios, dtype=float)
+    avail_w = 1 - margins[0] - margins[2] - spacing[0] * (len(width_ratios) - 1)
+    avail_h = 1 - margins[1] - margins[3] - spacing[1] * (len(height_ratios) - 1)
+    widths = avail_w * width_ratios / np.sum(width_ratios)
+    heights = avail_h * height_ratios / np.sum(height_ratios)
+    lefts = margins[0] + np.concatenate(([0], np.cumsum(widths + spacing[0])[:-1]))
+    tops = 1 - margins[3] - np.concatenate(([0], np.cumsum(heights + spacing[1])[:-1]))
+    return [[[float(lefts[ic]), float(tops[ir] - heights[ir]),
+              float(widths[ic]), float(heights[ir])]
+             for ic in range(len(widths))]
+            for ir in range(len(heights))]
+
+
+def inset_rect(rect, padding):
+    '''Shrinks [left, bottom, width, height] by (left, bottom, right, top) fractions of it.
+
+    Useful to leave room for tick labels inside a panel from grid_axes_rects.
+    '''
+    left, bottom, width, height = rect
+    return [left + padding[0] * width, bottom + padding[1] * height,
+            width * (1 - padding[0] - padding[2]), height * (1 - padding[1] - padding[3])]
+
+
+def split_rect_horizontally(rect, n, gap=0):
+    '''Splits [left, bottom, width, height] into n side-by-side rects.
+
+    ``gap`` is the space between neighbours as a fraction of the rect width.
+    '''
+    left, bottom, width, height = rect
+    sub_width = width * (1 - gap * (n - 1)) / n
+    return [[left + i * (sub_width + gap * width), bottom, sub_width, height] for i in range(n)]
+
+
+############# Rendering
+def figure_to_rgb(fig):
+    '''Draws a figure with an Agg canvas and returns its pixels: uint8 H X W X 3 (RGB).'''
+    fig.canvas.draw()
+    return np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()
+
+
+def force_map_level(matrix, vmax, power=0.5):
+    '''Display level in [0, 1] of pressure-sensor forces: (force / vmax) ** power.
+
+    The force_map_transform of the pressure-sensor displays (manually_label_forces,
+    animate_grasp, animate_pressure_sensors): power < 1 lifts the weak contacts.
+    '''
+    matrix = np.asarray(matrix, dtype=float)
+    if not vmax > 0:
+        return np.zeros(matrix.shape)
+    return np.power(np.clip(matrix / vmax, 0, 1), power)
+
+
+def pressure_group_rgb(matrix, group_map, colors, vmax, power=0.5, shading='saturation',
+                       unclaimed_color=(0.25, 0.25, 0.25)):
+    '''RGB image of a pressure-sensor frame with each sensel coloured by its group.
+
+    The force is turned into a level with force_map_level, which sets the saturation (blend from
+    white at no force to the group colour at ``vmax``) or the intensity (blend from black) of the
+    group colour.
+
+    Arguments:
+        matrix {array rows X cols} -- forces of the sensels.
+        group_map {array rows X cols of int} -- index into ``colors`` per sensel (e.g. from
+            forces.matched_contacts_group_map); out-of-range indices use ``unclaimed_color``.
+        colors {list of RGB(A) tuples} -- colour per group.
+        vmax {float} -- force shown at full colour.
+    Keyword Arguments:
+        power {float} -- exponent of force_map_level.
+        shading {str} -- 'saturation' (white background) or 'intensity' (black background).
+    Returns:
+        rgb {ndarray rows X cols X 3 of floats in [0, 1]}
+    '''
+    colors = np.asarray(colors, dtype=float)[:, :3]
+    group_map = np.asarray(group_map, dtype=int)
+    rgb = np.empty(group_map.shape + (3,))
+    rgb[:] = unclaimed_color
+    valid = (group_map >= 0) & (group_map < len(colors))
+    rgb[valid] = colors[group_map[valid]]
+    level = force_map_level(matrix, vmax, power=power)[..., None]
+    if shading == 'saturation':
+        return 1 - level * (1 - rgb)
+    if shading == 'intensity':
+        return level * rgb
+    raise ValueError('Unknown shading {}, use "saturation" or "intensity".'.format(shading))
+
+
 ############# Interval tracks
 def interval_step(starts, stops):
     '''Build x/y arrays of a 0/1 step signal that is high during each [start, stop].

@@ -97,6 +97,7 @@ def get_default_meta_structure():
         'digit_forces_dir': 'digit_forces',
         'segment_forces_dir': 'segment_forces',
         'mujoco_videos_dir': 'mujoco_videos',
+        'trial_overview_videos_dir': 'trial_overview_videos',
         'ps_dic': {},
         'ps_trialname_template': '{ps_serial}_{trial_number}',
         'kin_trialname_template': 'trial{trial_number}',
@@ -120,6 +121,9 @@ def get_default_meta_structure():
         # trial logged without a neural pulse); empty by default. Companion to the meta_neural
         # 'skip_ttl_intermediate' pulse drops, applied by the neural analysis / plotting scripts.
         'skip_trials': [],
+        # rotate the thorax in process_and_align_data so that the pressure sensor at tilt=0 is
+        # vertical in the world
+        'vertical_ps': True,
         'fps': 50,  # fill in
         'ps_markers': {
             'medial_sensor': ('o_sensor_tb', 'o_sensor_tf', 'o_sensor_bb', 'o_sensor_bf'),
@@ -286,6 +290,7 @@ def import_meta_structure(meta_structure_path, raw_dir=None, proc_dir=None):
         'digit_forces_dir',
         'segment_forces_dir',
         'mujoco_videos_dir',
+        'trial_overview_videos_dir',
     )
 
     pth_2_resolve_raw = (
