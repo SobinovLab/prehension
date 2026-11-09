@@ -32,6 +32,13 @@ from colorama import Fore, Style
 YES = f'{Fore.GREEN}✓{Style.RESET_ALL}'
 NO = f'{Fore.RED}x{Style.RESET_ALL}'
 
+# meaning of the four per-trial counts, printed with the legend
+TRIAL_COUNT_LEGEND = (
+    ('NEG', 'parent (input) file(s) do not exist'),
+    ('ZER', 'parent file(s) exist, but the children (output) files do not'),
+    ('POS', 'children file(s) exist'),
+    ('COR', 'children file(s) exist and are newer than the parents (up to date)'))
+
 
 ####################################### Callable classes to evaluate stages of processing
 class SessionProcessedBase():
@@ -370,14 +377,24 @@ class SpExportedForces(SessionProcessedBase):
 class SpTorques(SessionProcessedBase):
     header = 'Torques'
     _type = 'per_trial'
-    _legend = 'Actuating torques in the system. NOT IMPLEMENTED'
+    _legend = ('Actuating torques, with and without external forces, produced by the MuJoCo'
+               ' matching from the aligned data.')
 
     def __init__(self):
         super().__init__()
 
     def _eval_trial(self, trial):
-        # not implemented
-        return -1
+        if not trial.do_all_post_files_exist():
+            return -1
+        if not trial.do_torque_files_exist():
+            return 0
+
+        latest_pre_file = max(trial.all_post_files_times())
+        oldest_pos_file = min(trial.torque_files_times())
+
+        if latest_pre_file > oldest_pos_file:
+            return 1
+        return 2
 
 
 # ----------------- per session classes
@@ -577,6 +594,10 @@ def report_sessions_processing_status(session_wrappers, preset, evaluators=None,
     print('Legend:')
     for e in evaluators:
         print(f'\t{e.legend()}')
+    print('Per-trial columns count trials (POS, COR colors: green = at least the number of '
+          'successful trials, yellow = some, red = none):')
+    for key, desc in TRIAL_COUNT_LEGEND:
+        print(f'\t{key}: {desc}')
 
     session_field_width = max([len(sw.sess_name) for sw in session_wrappers])
     # first line

@@ -9,7 +9,7 @@ pseudo-R2-maximizing lag per unit, and saves the per-unit lags and their session
 the session's encoding/ folder (one file per predictor).  By default it then also fits and
 writes the encoding pseudo-R2 file at the session mode lag (the same output the encoding
 script produces), so a separate encoding run is not needed; pass --no_encoding to sweep the
-lag only.
+lag only.  With --units, the session mode lag is taken over only those units.
 
 Positive lags mean the covariate follows the firing rate (the encoding direction is
 opposite to causality).
@@ -93,8 +93,10 @@ if __name__ == "__main__":
         "--period", choices=PERIODS, default=None, metavar="PERIOD",
         help="Restrict every trial to a sub-period before the lag search: 'all' (whole trial, "
              "saved without a suffix), 'active_movement' (earliest movement onset -> hand "
-             "retreat), or 'active_grasp' (first grasp -> release). Default (per modality): "
-             "kinematics/torques -> active_movement, forces -> active_grasp.")
+             "retreat), 'active_grasp' (first grasp -> release), or 'active_movement_no_grasp' "
+             "(the reach and the retreat, without the grasp). Default (per modality): "
+             "joint angles/velocities -> active_movement_no_grasp, torques and combined groups "
+             "-> active_movement, forces -> active_grasp.")
     parser.add_argument(
         "--joint_group", "--joints", dest="joint_group", choices=sorted(JOINT_GROUPS),
         default=DEFAULT_JOINT_GROUP, metavar="GROUP",
@@ -102,6 +104,14 @@ if __name__ == "__main__":
              "'hand' (distal DOFs), 'proximal' (shoulder + elbow) or 'all' (every independent "
              "right-arm DOF). Must match the group encoding.py will fit. Default: {}.".format(
                  DEFAULT_JOINT_GROUP))
+    parser.add_argument(
+        "--units", nargs="+", default=None, metavar="UNIT_ID",
+        help="Search the lag over only these unit ids, so the saved session mode lag comes from "
+             "them (recorded in the lag JSON as 'unit_selection'); the encoding file is still "
+             "fit on all units at that lag. The keyword 'good' stands for the session's "
+             "meta_neural.json 'good_neurons' (e.g. --units good), and 'all' for every unit "
+             "(the same as the default). Use --overwrite to replace existing files. Default: "
+             "all units.")
     parser.add_argument(
         "--threshold_crossings", action="store_true",
         help="Use the threshold-crossing channels instead of the sorted units.")
@@ -122,5 +132,5 @@ if __name__ == "__main__":
         n_pcs=args.n_pcs, min_rate=args.min_rate, min_adj_r2=args.min_adj_r2,
         bin_width=args.bin_width, use_threshold_crossings=args.threshold_crossings,
         processes=args.processes, overwrite=args.overwrite, period=args.period,
-        write_encoding=args.write_encoding, joint_group=args.joint_group)
+        write_encoding=args.write_encoding, joint_group=args.joint_group, units=args.units)
     print("Program took {}.".format(datetime.timedelta(seconds=time.time() - start_time)))

@@ -44,7 +44,9 @@ if __name__ == "__main__":
     cmd_args.add_default_arguments(parser, ("session", "drift_correct"))
     parser.add_argument(
         "--units", type=str, default=None, nargs="*", metavar="UNIT_ID",
-        help="Unit ids to plot. If empty, plot all units.")
+        help="Unit ids to plot. If empty, plot all units. The keyword 'good' stands for the "
+             "unit ids listed in meta_neural.json 'good_neurons' (e.g. --units good), and "
+             "'all' for every unit.")
     parser.add_argument(
         "--align", type=str, default="first_grasp_start",
         help="Trial timepoint to align to: a timepoints.csv column (e.g. "
@@ -81,10 +83,6 @@ if __name__ == "__main__":
              "Recording2, ...); accepts 2 or 'Recording2'. The NWB is per-session "
              "so this does not change what is read. Default: probe default.")
     parser.add_argument(
-        "--only_good", action="store_true",
-        help="Plot only the unit ids listed in meta_neural.json 'good_neurons' "
-             "(ignored if --units is given).")
-    parser.add_argument(
         "--min_rate", type=float, default=None, metavar="HZ",
         help="Optional threshold: drop units with mean rate at or below this (Hz). "
              "Default: from meta_neural.json 'min_rate' if present, else no filter.")
@@ -120,7 +118,7 @@ if __name__ == "__main__":
         neuron_ids=args.units, align_timepoint=args.align, group_column=args.group_column,
         before=args.before, after=args.after, filter_sigma=args.filter_sigma,
         skip_ttl=args.skip_ttl, skip_ttl_last=args.skip_ttl_last,
-        recording=args.recording, only_good=args.only_good, min_rate=args.min_rate,
+        recording=args.recording, min_rate=args.min_rate,
         modulation_alpha=args.modulation_alpha, drift_correct=args.drift_correct,
         use_threshold_crossings=args.threshold_crossings, save=args.save)
     print("Program took {}.".format(datetime.timedelta(seconds=time.time() - start_time)))

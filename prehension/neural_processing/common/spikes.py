@@ -39,6 +39,9 @@ AFTER = 1.0            # s after
 BIN_WIDTH = 0.02       # s
 FILTER_SIGMA = 0.05    # s, Gaussian smoothing of firing-rate traces
 
+# Keyword in a unit-id list (e.g. --units all) standing for every unit of the session.
+ALL_UNITS = 'all'
+
 
 def read_nwb_spikes_and_ttl(nwb_path):
     """Read per-unit spike times, unit ids and per-pulse TTL windows from the NWB.
@@ -138,8 +141,8 @@ def smooth_rate(rate, filter_sigma, bin_width):
 
 
 def resolve_neuron_selection(unit_ids, neuron_ids):
-    """Map requested unit ids to indices into unit_ids.  None/[] -> all."""
-    if not neuron_ids:
+    """Map requested unit ids to indices into unit_ids.  None/[] or ALL_UNITS ('all') -> all."""
+    if not neuron_ids or ALL_UNITS in neuron_ids:
         return list(range(len(unit_ids))), list(unit_ids)
     id_to_index = {}
     for i, uid in enumerate(unit_ids):

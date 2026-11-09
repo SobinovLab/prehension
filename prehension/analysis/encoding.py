@@ -23,8 +23,10 @@ pR2-maximizing lag, and saves the per-unit lags and their session mode; when tha
 present, encoding_models applies the session mode lag for that predictor.
 
 Each fit can be restricted to a sub-period of every trial (PERIODS): the whole trial
-('all'), the reach-grasp-retreat movement ('active_movement') or the grasp itself
-('active_grasp'), with the window read per trial from timepoints.csv (create_timepoints).
+('all'), the reach-grasp-retreat movement ('active_movement'), the grasp itself
+('active_grasp') or the movement without the grasp ('active_movement_no_grasp': the reach and
+the retreat, kept as two separate segments per trial), with the windows read per trial from
+timepoints.csv (create_timepoints).
 The period is recorded in each output file and appended to its name ('all' stays
 unsuffixed); when no period is requested each predictor uses its DEFAULT_PERIODS entry.
 
@@ -50,16 +52,19 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import os
 
 import numpy as np
+import scipy.signal
 
 from ..tools import io, filters
 from ..tools.constants import DISTAL_DOFS, PROXIMAL_DOFS, ALL_DOFS
 from ..tools.logs import rs, ws
 from ..tools.stats import run_pca
 from ..tools.encoding import fit_glms_over_units
-from ..neural_processing.common.spikes import smooth_rate, resolve_neuron_selection
+from ..neural_processing.common.spikes import smooth_rate, resolve_neuron_selection, ALL_UNITS
 from ..neural_plotting.common.behaviour import get_timepoint
-from ..neural_plotting.common.pooling import load_session_trials
+from ..neural_plotting.common.pooling import (
+    load_session_trials, load_session_meta_neural, expand_good_units, GOOD_UNITS)
 from . import behavior_pooling
+from .encoding_predictor_sets import unit_predictor_sets, compare_modality_predictors
 
 # Predictor signals the GLM supports.  joint_velocity is derived from the joint angles
 # (tools.filters.joint_velocity); the rest load a per-trial signal CSV via SIGNAL_SPECS.
@@ -99,6 +104,9 @@ ENCODING_SUBDIR = 'encoding'
 # (the Poisson GLM models the binned spike rate directly).
 FILTER_SIGMA = 0.0
 
+# Welch segment (= FFT) length (s) of the --psd spectra; shorter trials are zero-padded to it.
+PSD_SEGMENT = 2.0
+
 # lag sweep (seconds); the step defaults to the bin width (1/fps) so lags fall on bins.
 LAG_MIN = -1.0
 LAG_MAX = 1.0
@@ -112,17 +120,20 @@ MIN_ADJ_R2 = 0.025      # skip units whose adjusted pseudo-R2 falls below this (
 PERIOD_ALL = 'all'
 PERIOD_ACTIVE_MOVEMENT = 'active_movement'   # earliest limb-movement onset -> hand back at rest
 PERIOD_ACTIVE_GRASP = 'active_grasp'         # first grasp (force on) -> release (force off)
-PERIODS = (PERIOD_ALL, PERIOD_ACTIVE_MOVEMENT, PERIOD_ACTIVE_GRASP)
+# active_movement with active_grasp cut out: the reach and the retreat, two windows per trial
+PERIOD_MOVEMENT_NO_GRASP = 'active_movement_no_grasp'
+PERIODS = (PERIOD_ALL, PERIOD_ACTIVE_MOVEMENT, PERIOD_ACTIVE_GRASP, PERIOD_MOVEMENT_NO_GRASP)
 
 # active_movement starts at the earliest available onset (the reach begins with whichever
 # joint moves first); these are the movement-onset columns, proximal to distal.
 MOVEMENT_ONSET_KEYS = ('shoulder_onset', 'elbow_onset', 'wrist_onset', 'finger_onset')
 
-# Per-predictor default period when none is requested on the command line: kinematics and
-# torques are informative throughout the movement, forces only while the object is grasped.
+# Per-predictor default period when none is requested on the command line: joint angles and
+# velocities over the movement without the grasp (reach + retreat, when the hand moves), torques
+# throughout the movement, forces only while the object is grasped.
 DEFAULT_PERIODS = {
-    'joint_angles': PERIOD_ACTIVE_MOVEMENT,
-    'joint_velocity': PERIOD_ACTIVE_MOVEMENT,
+    'joint_angles': PERIOD_MOVEMENT_NO_GRASP,
+    'joint_velocity': PERIOD_MOVEMENT_NO_GRASP,
     'torques': PERIOD_ACTIVE_MOVEMENT,
     'digit_forces': PERIOD_ACTIVE_GRASP,
     'segment_forces': PERIOD_ACTIVE_GRASP,
@@ -251,30 +262,34 @@ def _load_predictor(trial, predictor, joint_group='all'):
     return times, names, values
 
 
-def _trial_period_window(trial, period):
-    """(t_start, t_end) seconds-since-TTL bounding `period` within a trial, or None to skip it.
+def _trial_period_windows(trial, period):
+    """[(t_start, t_end), ...] seconds-since-TTL windows making up `period` within a trial.
 
-    PERIOD_ALL spans the whole trial ((-inf, inf); no masking).  PERIOD_ACTIVE_MOVEMENT runs
+    PERIOD_ALL spans the whole trial ([(-inf, inf)]; no masking).  PERIOD_ACTIVE_MOVEMENT runs
     from the earliest available limb-movement onset (MOVEMENT_ONSET_KEYS) to hand_retreat_time;
-    PERIOD_ACTIVE_GRASP from first_grasp_start to release.  The timepoints come from
-    load_timepoints_into_msession (via get_timepoint); when a bounding one is missing / not
-    finite or the window is non-positive, returns None so the caller drops that trial.
+    PERIOD_ACTIVE_GRASP from first_grasp_start to release; PERIOD_MOVEMENT_NO_GRASP is the
+    movement with the grasp cut out, as two windows: the reach (movement onset ->
+    first_grasp_start) and the retreat (release -> hand_retreat_time).  The timepoints come
+    from load_timepoints_into_msession (via get_timepoint); a window with a missing / non-finite
+    bound or a non-positive length is left out, so an empty list means the caller drops the
+    trial.  Callers keep each window as its own segment, so nothing spans a cut.
     """
     if period == PERIOD_ALL:
-        return -np.inf, np.inf
-    if period == PERIOD_ACTIVE_MOVEMENT:
-        onsets = [t for t in (get_timepoint(trial, k) for k in MOVEMENT_ONSET_KEYS)
-                  if t is not None]
-        start = min(onsets) if onsets else None
-        end = get_timepoint(trial, 'hand_retreat_time')
-    elif period == PERIOD_ACTIVE_GRASP:
-        start = get_timepoint(trial, 'first_grasp_start')
-        end = get_timepoint(trial, 'release')
-    else:
+        return [(-np.inf, np.inf)]
+    if period not in PERIODS:
         raise ValueError('Unknown period {!r} (expected one of {}).'.format(period, PERIODS))
-    if start is None or end is None or end <= start:
-        return None
-    return float(start), float(end)
+    onsets = [t for t in (get_timepoint(trial, k) for k in MOVEMENT_ONSET_KEYS) if t is not None]
+    move_start = min(onsets) if onsets else None
+    move_end = get_timepoint(trial, 'hand_retreat_time')
+    grasp_start = get_timepoint(trial, 'first_grasp_start')
+    grasp_end = get_timepoint(trial, 'release')
+    bounds = {
+        PERIOD_ACTIVE_MOVEMENT: [(move_start, move_end)],
+        PERIOD_ACTIVE_GRASP: [(grasp_start, grasp_end)],
+        PERIOD_MOVEMENT_NO_GRASP: [(move_start, grasp_start), (grasp_end, move_end)],
+    }[period]
+    return [(float(s), float(e)) for s, e in bounds
+            if s is not None and e is not None and e > s]
 
 
 def _lag_pair(X, Y, lag_bins):
@@ -299,18 +314,19 @@ def _pool_encoding_trials(server, processed_server, session, predictor, bin_widt
     Reads the neural source (sorted neural.nwb by default, threshold crossings when
     requested / when the sorted file is missing), pairs TTL pulses to trials positionally
     (meta_neural skip_ttl / skip_ttl_last / skip_ttl_intermediate and meta_structure
-    skip_trials), and for every successful trial that has the
-    predictor: bins each unit's rate -- Gaussian-smoothed with SD `filter_sigma` (s) only when
-    it is positive; the default FILTER_SIGMA = 0 leaves it unsmoothed -- and resamples every
-    predictor channel onto the same bin centres (seconds-since-TTL frame).  A combined-group
-    predictor (PREDICTOR_GROUPS) concatenates its base predictors' channels, over their
-    overlapping time range, into one design.  When `period` is not PERIOD_ALL each trial
-    is then cropped to that sub-period's window (_trial_period_window, from
-    timepoints.csv); any smoothing runs on the whole trial first, so the crop adds no
-    edge artefact, and trials without a valid window are dropped.  Returns
+    skip_trials), and for every successful trial that has the predictor: bins each unit's
+    rate -- Gaussian-smoothed with SD `filter_sigma` (s) only when it is positive, within the
+    trial so it never spans trials; the default FILTER_SIGMA = 0 leaves it unsmoothed -- and
+    resamples every predictor channel onto the same bin centres (seconds-since-TTL frame).
+    A combined-group predictor (PREDICTOR_GROUPS) concatenates its base predictors' channels,
+    over their overlapping time range, into one design.  When `period` is not PERIOD_ALL each
+    trial is then cropped to that sub-period's windows (_trial_period_windows, from
+    timepoints.csv), each window kept as its own segment (PERIOD_MOVEMENT_NO_GRASP gives two,
+    the reach and the retreat); any smoothing runs on the whole trial first, so the crop adds
+    no edge artefact, and trials without a valid window are dropped.  Returns
     (trials_X, trials_Y, unit_ids, channel_names, bin_width, fps), where trials_X[i] is
-    (n_bins_i, n_channels) and trials_Y[i] is (n_bins_i, n_units); the caller applies the
-    lag and concatenates.  bin_width defaults to 1/mstruct['fps'].
+    (n_bins_i, n_channels) and trials_Y[i] is (n_bins_i, n_units) for segment i; the caller
+    applies the lag per segment and concatenates.  bin_width defaults to 1/mstruct['fps'].
     """
     # the session's successful trials with their spikes (seconds since TTL), positionally
     # paired to the TTL pulses; per-trial timepoints are only needed to crop to a sub-period
@@ -352,6 +368,7 @@ def _pool_encoding_trials(server, processed_server, session, predictor, bin_widt
             continue
         centers = bins[:-1] + bin_width / 2
 
+        # bin and smooth each trial on its own, so the smoothing never spans two trials
         rate = np.zeros((centers.size, n_units))
         for i_n in range(n_units):
             counts, _ = np.histogram(trial.spikes[i_n], bins=bins)
@@ -367,16 +384,13 @@ def _pool_encoding_trials(server, processed_server, session, predictor, bin_widt
         design = np.column_stack(cols)
         names = ch_names if names is None else names
 
-        # crop to the requested sub-period (whole trial for PERIOD_ALL); drop trials whose
-        # window is undefined (missing timepoints) or falls outside the trial's bins
-        window = _trial_period_window(trial, period)
-        if window is None:
-            continue
-        keep = (centers >= window[0]) & (centers <= window[1])
-        if not np.any(keep):
-            continue
-        trials_X.append(design[keep])
-        trials_Y.append(rate[keep])
+        # crop to the requested sub-period (whole trial for PERIOD_ALL), one segment per period
+        # window; windows that are undefined (missing timepoints) or outside the bins are dropped
+        for t0, t1 in _trial_period_windows(trial, period):
+            keep = (centers >= t0) & (centers <= t1)
+            if np.any(keep):
+                trials_X.append(design[keep])
+                trials_Y.append(rate[keep])
 
     if not trials_X:
         raise ValueError('No usable trials for predictor {} in session {}.'.format(
@@ -416,20 +430,24 @@ def pool_encoding(server, processed_server, session, predictor, bin_width=None,
     """Continuous (X, Y) encoding design for a session at a given input->output lag.
 
     Returns (X (n_samples, n_channels), Y (n_samples, n_units), unit_ids, channel_names,
-    bin_width, fps).  See _pool_encoding_trials for the assembly (and `period`, the trial
-    sub-period the segments are cropped to, and `joint_group`, the DOF group the per-DOF
-    predictors are restricted to); `lag` (s) is applied as round(lag / bin_width) bins
+    bin_width, fps, trial_lengths), with trial_lengths the number of rows each concatenated
+    trial contributes (in order).  See _pool_encoding_trials for the assembly (and `period`,
+    the trial sub-period the segments are cropped to, and `joint_group`, the DOF group the
+    per-DOF predictors are restricted to); `lag` (s) is applied as round(lag / bin_width) bins
     (positive = covariate follows firing rate).
     """
     trials_X, trials_Y, unit_ids, names, bw, fps = _pool_encoding_trials(
         server, processed_server, session, predictor, bin_width=bin_width,
         filter_sigma=filter_sigma, use_threshold_crossings=use_threshold_crossings,
         period=period, joint_group=joint_group)
-    X, Y = _assemble(trials_X, trials_Y, int(round(lag / bw)))
+    lag_bins = int(round(lag / bw))
+    X, Y = _assemble(trials_X, trials_Y, lag_bins)
     if X is None:
         raise ValueError('No samples after applying lag {}s to {} / {}.'.format(
             lag, session, predictor))
-    return X, Y, unit_ids, names, bw, fps
+    trial_lengths = [n for n in (_lag_pair(Xd, Yd, lag_bins)[1].shape[0]
+                                 for Xd, Yd in zip(trials_X, trials_Y)) if n >= 1]
+    return X, Y, unit_ids, names, bw, fps, trial_lengths
 
 
 def read_optimal_lag(processed_server, session, predictor, use_threshold_crossings=False,
@@ -447,7 +465,7 @@ def read_optimal_lag(processed_server, session, predictor, use_threshold_crossin
 
 def _save_encoding(path, session, predictor, use_threshold_crossings, period, bin_width, fps,
                    lag, n_folds, alpha, max_predictors, n_pcs, names, unit_ids, results,
-                   joint_group='all'):
+                   joint_group='all', filter_sigma=FILTER_SIGMA):
     """Write the per-unit encoding performance + full fit spec as human-readable JSON."""
     units = [{'unit_id': str(uid), 'pr2': _round(r[0]), 'adj_pr2': _round(r[1])}
              for uid, r in zip(unit_ids, results)]
@@ -461,7 +479,7 @@ def _save_encoding(path, session, predictor, use_threshold_crossings, period, bi
         'source': 'threshold_crossings' if use_threshold_crossings else 'sorted',
         'bin_width_s': bin_width,
         'fps': fps,
-        'filter_sigma_s': FILTER_SIGMA,
+        'filter_sigma_s': filter_sigma,
         'lag_s': lag,
         'model': 'poisson_glm',
         'regularization': 'l2',
@@ -493,23 +511,39 @@ def _mode(values):
 def encoding_models(server, processed_server, sessions, predictors=ALL_PREDICTORS, n_folds=5,
                     alpha=1e-4, max_predictors=None, n_pcs=None, bin_width=None,
                     units=None, plot_units=None, use_threshold_crossings=False, processes=1,
-                    overwrite=False, period=None, joint_group=DEFAULT_JOINT_GROUP):
+                    overwrite=False, period=None, joint_group=DEFAULT_JOINT_GROUP,
+                    filter_sigma=FILTER_SIGMA, lag=None, psd=False):
     """Fit and save Poisson GLM encoding models for each session and predictor.
 
-    For every session and predictor, applies the session optimal lag if the matching
+    For every session and predictor, applies `lag` (s; positive = covariate follows the firing
+    rate, as in optimal_lag) when given, else the session optimal lag if the matching
     <predictor>_lag[...] .json is present (else 0), assembles the design (pool_encoding),
     fits a cross-validated Poisson GLM per unit (tools.encoding.fit_glms_over_units) and
     saves the per-unit pR2 / adjusted-pR2 and the full fit specification to
     encoding/encoding_<predictor>[_<period>][_<joint_group>][_tx].json.  When plot_units is
-    given, the actual vs predicted firing-rate traces of those units are also plotted (see
-    plot_encoding_traces).  A predictor with no usable data in a session is skipped with a
-    warning; existing outputs are skipped unless overwrite.
+    given, the actual vs predicted firing-rate traces of those units are also plotted, titled
+    with their pR2 / adjusted pR2 (see plot_encoding_traces), plus one swarm per session of
+    the fitted units' pR2 for every predictor fit (plot_encoding_pr2_swarm).  A predictor
+    with no usable data in a session is skipped with a warning; existing outputs are skipped
+    unless overwrite.
+
+    When `psd`, the power spectral density of every unit's rate and every covariate channel is
+    computed on exactly the traces the GLM is fit on (filtered, lagged, period-cropped, after
+    any PCA), per trial (trials_psd), and plotted as one figure per session and predictor, units
+    and covariates in side-by-side panels with their medians (plot_encoding_psd).  The PSD is
+    plotted even when the output already exists (the fit is then still skipped unless
+    overwrite).
 
     `period` restricts every trial to a sub-period before fitting (see PERIODS): pass one of
     PERIODS to force it for all predictors, or None (default) to use each predictor's
     DEFAULT_PERIODS entry (resolve_period).  The effective period is recorded in each output
     file and, unless PERIOD_ALL, appended to its name; the lag applied is the one saved for
     the same period.
+
+    `filter_sigma` is the SD (s) of the Gaussian smoothing of each unit's binned rate before
+    fitting; the default FILTER_SIGMA = 0 leaves it unsmoothed.  The value is recorded in each
+    output file (not in its name).  So is the applied lag: a fixed `lag` overrides the saved
+    optimal lag of every predictor but does not change the output name.
 
     `joint_group` restricts the per-DOF predictors (positions, velocities, torques) to a joint
     group (JOINT_GROUPS): 'hand' (the default; distal DOFs), 'proximal' (shoulder + elbow) or
@@ -521,30 +555,60 @@ def encoding_models(server, processed_server, sessions, predictors=ALL_PREDICTOR
     two, so every requested / plotted unit has its fit) and the result is reported to the log
     but NOT saved: the encoding JSON is neither checked for existence nor written, so a subset
     of units can be (re)computed, inspected and plotted without regenerating or clobbering the
-    full-session file.
+    full-session file.  The keyword 'good' (GOOD_UNITS) in `units` / `plot_units` stands for
+    each session's meta_neural.json 'good_neurons', and 'all' (ALL_UNITS) for every unit (so
+    plot_units=['all'] fits and plots every unit, still without saving).
+
+    When more than one predictor is given with `max_predictors`, each unit's lasso-selected
+    predictor sets are also compared across the predictors fit in the session, by digit
+    (encoding_predictor_sets.compare_modality_predictors): a histogram of the number of units
+    with each digit among their predictors, per predictor, and, for every pair of predictors,
+    swarms of the per-unit minimum and Hausdorff digit distances against a unit-shuffled null.
+    Predictors skipped because their output exists are left out (use overwrite).  Not done with
+    `n_pcs` (principal components have no digit).
     """
-    # plot_units needs those units fit, so treat units and/or plot_units as an inspect-only
-    # subset: fit just the union of them and neither check nor overwrite the saved file.
-    subset = list(dict.fromkeys((units or []) + (plot_units or []))) or None
+    compare_sets = len(predictors) > 1 and bool(max_predictors)
+    if len(predictors) > 1 and not max_predictors:
+        ws('The predictor-set comparison across modalities needs max_predictors; not done.')
+    if compare_sets and n_pcs:
+        ws('Principal-component predictors have no digit; the predictor-set comparison is '
+           'not done with n_pcs.')
+        compare_sets = False
     for session in sessions:
+        # the 'good' keyword expands to this session's meta_neural good_neurons
+        try:
+            s_units = _session_units(server, processed_server, session, units)
+            s_plot_units = _session_units(server, processed_server, session, plot_units)
+        except Exception as e:  # noqa: BLE001
+            ws('Skipping session {}: {}'.format(session, e))
+            continue
+        # plot_units needs those units fit, so treat units and/or plot_units as an inspect-only
+        # subset: fit just the union of them and neither check nor overwrite the saved file.
+        subset = list(dict.fromkeys((s_units or []) + (s_plot_units or []))) or None
         if not subset:
             os.makedirs(encoding_dir(processed_server, session), exist_ok=True)
+        pr2_by_predictor = {}   # per-unit pR2 of each predictor fit, for the plot_units swarm
+        predictor_sets = {}     # per-unit lasso-selected predictors, for the digit comparison
         for predictor in predictors:
             eff_period = resolve_period(predictor, period)
             out = encoding_json_path(processed_server, session, predictor,
                                      use_threshold_crossings, eff_period, joint_group)
             # With an inspect-only unit subset the saved JSON is left untouched (no existence
-            # check, no write); otherwise skip predictors whose output already exists.
-            if not subset and os.path.exists(out) and not overwrite:
+            # check, no write); otherwise skip predictors whose output already exists (still
+            # assembling the design for the PSD when psd).
+            exists = not subset and os.path.exists(out) and not overwrite
+            if exists and not psd:
                 rs('  {} / {} [{}] {{{}}}: {} exists; skipping (use --overwrite).'.format(
                     session, predictor, eff_period, joint_group, os.path.basename(out)))
                 continue
-            lag = read_optimal_lag(processed_server, session, predictor,
-                                   use_threshold_crossings, eff_period, joint_group)
+            p_lag = lag if lag is not None else read_optimal_lag(
+                processed_server, session, predictor, use_threshold_crossings, eff_period,
+                joint_group)
             try:
-                X, Y, unit_ids, names, bin_width_used, fps = pool_encoding(
+                X, Y, unit_ids, names, bin_width_used, fps, trial_lengths = pool_encoding(
                     server, processed_server, session, predictor, bin_width=bin_width,
-                    lag=lag, use_threshold_crossings=use_threshold_crossings, period=eff_period,
+                    filter_sigma=filter_sigma, lag=p_lag,
+                    use_threshold_crossings=use_threshold_crossings, period=eff_period,
                     joint_group=joint_group)
                 if subset:
                     sel, unit_ids = resolve_neuron_selection(unit_ids, subset)
@@ -556,21 +620,101 @@ def encoding_models(server, processed_server, sessions, predictors=ALL_PREDICTOR
             X, names, n_pcs_used = _maybe_pca(X, names, n_pcs)
             rs('Encoding {} / {} [{}] {{{}}}: {} samples, {} predictors, {} units '
                '(lag {:.3f}s).'.format(session, predictor, eff_period, joint_group, X.shape[0],
-                                       X.shape[1], Y.shape[1], lag))
+                                       X.shape[1], Y.shape[1], p_lag))
+            _report_fit_spec(bin_width, bin_width_used, fps, filter_sigma, p_lag, lag,
+                             use_threshold_crossings, n_folds, alpha, max_predictors, n_pcs_used)
+            if psd:
+                # spectra of exactly the traces the GLM is fit on (filtered, lagged, cropped)
+                freqs, psd_units = trials_psd(Y, trial_lengths, bin_width_used)
+                _, psd_covariates = trials_psd(X, trial_lengths, bin_width_used)
+                plot_encoding_psd(processed_server, session, predictor, freqs, psd_units,
+                                  psd_covariates, eff_period, joint_group,
+                                  use_threshold_crossings)
+            if exists:
+                rs('  {} / {} [{}] {{{}}}: {} exists; not refitting (use --overwrite).'.format(
+                    session, predictor, eff_period, joint_group, os.path.basename(out)))
+                continue
             results = fit_glms_over_units(X, Y, n_folds=n_folds, alpha=alpha,
                                           max_predictors=max_predictors, processes=processes)
-            if subset:
+            # per-unit scores (and, with max_predictors, the lasso-selected predictors)
+            if subset or max_predictors:
                 for uid, r in zip(unit_ids, results):
-                    rs('  {} / {} unit {}: pR2={}, adj_pR2={}.'.format(
-                        session, predictor, uid, _round(r[0]), _round(r[1])))
-            else:
+                    rs('  {} / {} unit {}: pR2={}, adj_pR2={}{}.'.format(
+                        session, predictor, uid, _round(r[0]), _round(r[1]),
+                        '; predictors: ' + _selected_predictors(r, names) if max_predictors
+                        else ''))
+            if compare_sets:
+                predictor_sets[predictor] = unit_predictor_sets(unit_ids, names, results)
+            if not subset:
                 _save_encoding(out, session, predictor, use_threshold_crossings, eff_period,
-                               bin_width_used, fps, lag, n_folds, alpha, max_predictors,
-                               n_pcs_used, names, unit_ids, results, joint_group)
-            if plot_units:
+                               bin_width_used, fps, p_lag, n_folds, alpha, max_predictors,
+                               n_pcs_used, names, unit_ids, results, joint_group, filter_sigma)
+            if s_plot_units:
                 plot_encoding_traces(processed_server, session, predictor, X, Y, unit_ids,
-                                     names, plot_units, bin_width_used, alpha,
-                                     use_threshold_crossings)
+                                     names, s_plot_units, bin_width_used, alpha,
+                                     use_threshold_crossings, results=results,
+                                     trial_lengths=trial_lengths)
+                pr2_by_predictor[predictor] = [r[0] for r in results]
+        if pr2_by_predictor:
+            plot_encoding_pr2_swarm(processed_server, session, pr2_by_predictor,
+                                    use_threshold_crossings)
+        if len(predictor_sets) > 1:
+            compare_modality_predictors(
+                os.path.join(processed_server, session, 'prehension_plots'), session,
+                predictor_sets, '{}{}{}'.format(_period_suffix(period),
+                                                _joint_group_suffix(joint_group),
+                                                _suffix(use_threshold_crossings)))
+
+
+def _report_fit_spec(bin_width_arg, bin_width, fps, filter_sigma, lag, lag_arg,
+                     use_threshold_crossings, n_folds, alpha, max_predictors, n_pcs):
+    """Log the binning, filtering, lag and GLM parameters an encoding fit uses.
+
+    `bin_width_arg` is the requested bin width (None -> the 1/fps default) and `bin_width`
+    the one actually used; likewise `lag_arg` is the requested lag (None -> the saved
+    session optimal lag, else 0) and `lag` the one applied; `filter_sigma` the rate smoothing
+    SD (s; <= 0 -> none); `n_pcs` the number of principal components the design was reduced
+    to (None -> the raw covariates).
+    """
+    smoothing = ('Gaussian, SD {} s ({:.2f} bins)'.format(filter_sigma, filter_sigma / bin_width)
+                 if filter_sigma and filter_sigma > 0 else 'none (binned spike rate)')
+    rs('  bin width: {:.4f} s ({}; fps {})'.format(
+        bin_width, 'given' if bin_width_arg else 'default 1/fps', fps))
+    rs('  neural: {} units, rate smoothing {}'.format(
+        'threshold-crossing' if use_threshold_crossings else 'sorted', smoothing))
+    rs('  covariates: linearly interpolated onto the bin centres (joint velocity: '
+       'unfiltered derivative of the joint angles); PCA: {}'.format(
+           '{} PCs'.format(n_pcs) if n_pcs else 'off'))
+    rs('  lag: {:.4f} s = {} bin(s) ({}; positive = covariate follows the rate)'.format(
+        lag, int(round(lag / bin_width)),
+        'given' if lag_arg is not None else 'saved optimal lag, else 0'))
+    rs('  GLM: Poisson, L2 alpha {}, {}-fold shuffled CV, predictors: {}'.format(
+        alpha, n_folds, 'lasso-selected <= {}'.format(max_predictors) if max_predictors
+        else 'all'))
+
+
+def _selected_predictors(result, names):
+    """The predictor channels the lasso selector kept for one unit (--max_predictors), as text.
+
+    `result` is the unit's fit_glms_over_units entry.  The selection is refit on every CV fold,
+    so each channel is listed with the number of folds that kept it (most often kept first,
+    then in design order).
+    """
+    folds = result[3]['selected_columns']
+    counts = np.bincount(np.concatenate(folds).astype(int), minlength=len(names))
+    order = sorted(np.nonzero(counts)[0], key=lambda c: (-counts[c], c))
+    return ', '.join('{} ({}/{})'.format(names[c], counts[c], len(folds)) for c in order)
+
+
+def _session_units(server, processed_server, session, units):
+    """`units` with the GOOD_UNITS keyword expanded to the session's meta_neural good_neurons.
+
+    meta_neural is read only when the keyword is present; other lists are returned unchanged.
+    """
+    if not units or GOOD_UNITS not in units:
+        return units
+    return expand_good_units(
+        units, load_session_meta_neural(server, processed_server, session), session)
 
 
 def _mean_rates(trials_Y):
@@ -612,7 +756,7 @@ def optimal_lag(server, processed_server, sessions, predictors=ALL_PREDICTORS, l
                 lag_max=LAG_MAX, lag_step=None, n_folds=5, alpha=1e-4, max_predictors=None,
                 n_pcs=None, min_rate=LAG_MIN_RATE_HZ, min_adj_r2=MIN_ADJ_R2, bin_width=None,
                 use_threshold_crossings=False, processes=1, overwrite=False, period=None,
-                write_encoding=True, joint_group=DEFAULT_JOINT_GROUP):
+                write_encoding=True, joint_group=DEFAULT_JOINT_GROUP, units=None):
     """Find and save the pR2-maximizing input->output lag per unit (and its session mode).
 
     For each session and predictor the per-trial segments are assembled once, then:
@@ -639,10 +783,23 @@ def optimal_lag(server, processed_server, sessions, predictors=ALL_PREDICTORS, l
     missing one -- e.g. write the encoding for a period whose lag already exists).  `joint_group`
     restricts the per-DOF predictors to a JOINT_GROUPS group ('hand' default; see encoding_models);
     it is recorded / appended to the file names so the lag matches the group encoding_models fits.
+
+    `units` restricts the lag search, and so the session mode, to those unit ids (the keyword
+    'good' stands for each session's meta_neural.json 'good_neurons', and 'all' for every unit,
+    the same as None); the subset is recorded
+    in the saved lag file ('unit_selection'), and the encoding file is still fit on every unit
+    at that mode lag.  Existing outputs are skipped unless overwrite, as above.
     """
     import tqdm
 
     for session in sessions:
+        try:
+            subset = _session_units(server, processed_server, session, units)
+        except Exception as e:  # noqa: BLE001
+            ws('Skipping session {}: {}'.format(session, e))
+            continue
+        if subset and ALL_UNITS in subset:
+            subset = None   # every unit, the default (recorded as 'all')
         os.makedirs(encoding_dir(processed_server, session), exist_ok=True)
         for predictor in predictors:
             eff_period = resolve_period(predictor, period)
@@ -661,6 +818,11 @@ def optimal_lag(server, processed_server, sessions, predictors=ALL_PREDICTORS, l
                     server, processed_server, session, predictor, bin_width=bin_width,
                     use_threshold_crossings=use_threshold_crossings, period=eff_period,
                     joint_group=joint_group)
+                # the lag is searched over the `units` subset only; the encoding fits every unit
+                lag_unit_ids, lag_Y = unit_ids, trials_Y
+                if subset:
+                    sel, lag_unit_ids = resolve_neuron_selection(unit_ids, subset)
+                    lag_Y = [Yd[:, sel] for Yd in trials_Y]
             except Exception as e:  # noqa: BLE001
                 ws('Skipping {} / {} [{}] {{{}}}: {}'.format(
                     session, predictor, eff_period, joint_group, e))
@@ -671,9 +833,9 @@ def optimal_lag(server, processed_server, sessions, predictors=ALL_PREDICTORS, l
                 lags = np.arange(lag_min, lag_max + step / 2, step)
 
                 # C1: only search sufficiently active units
-                kept = np.nonzero(_mean_rates(trials_Y) > min_rate)[0]
+                kept = np.nonzero(_mean_rates(lag_Y) > min_rate)[0]
                 rs('Optimal lag {} / {} [{}]: {} lags; {} / {} units above {} Hz.'.format(
-                    session, predictor, eff_period, len(lags), kept.size, len(unit_ids),
+                    session, predictor, eff_period, len(lags), kept.size, len(lag_unit_ids),
                     min_rate))
                 if kept.size == 0:
                     ws('Skipping {} / {}: no unit above {} Hz.'.format(
@@ -683,7 +845,7 @@ def optimal_lag(server, processed_server, sessions, predictors=ALL_PREDICTORS, l
                 # B2/B3: locate each kept unit's lag with the cheap OLS surrogate over all lags,
                 # ignoring the +/- window edges (a peak pinned at the sweep boundary is clipped /
                 # unreliable) by masking the first and last lag before the argmax.
-                surrogate = _lag_surrogate_r2(trials_X, trials_Y, kept, lags, bw)
+                surrogate = _lag_surrogate_r2(trials_X, lag_Y, kept, lags, bw)
                 if surrogate.shape[1] > 2:
                     surrogate[:, 0] = np.nan
                     surrogate[:, -1] = np.nan
@@ -692,13 +854,13 @@ def optimal_lag(server, processed_server, sessions, predictors=ALL_PREDICTORS, l
 
                 # B2: confirm with the exact CV Poisson pR2 only at each unit's selected lag,
                 # fitting together the units that chose the same lag (one assemble+fit per lag).
-                best_lag = np.full(len(unit_ids), np.nan)
-                best_pr2 = np.full(len(unit_ids), np.nan)
+                best_lag = np.full(len(lag_unit_ids), np.nan)
+                best_pr2 = np.full(len(lag_unit_ids), np.nan)
                 distinct = sorted(set(best_j[best_j >= 0].tolist()))
                 for j in tqdm.tqdm(distinct, desc='lag confirm {}/{}'.format(session, predictor),
                                    ncols=100):
                     members = kept[best_j == j]                # global unit indices at lag j
-                    X, Y = _assemble(trials_X, trials_Y, int(round(lags[j] / bw)))
+                    X, Y = _assemble(trials_X, lag_Y, int(round(lags[j] / bw)))
                     if X is None:
                         continue
                     if n_pcs:
@@ -713,8 +875,8 @@ def optimal_lag(server, processed_server, sessions, predictors=ALL_PREDICTORS, l
                             best_pr2[gidx] = r[0]
 
                 mode_lag = _save_lag(lag_out, session, predictor, use_threshold_crossings,
-                                     eff_period, bw, fps, lags, unit_ids, best_lag, best_pr2,
-                                     min_rate, min_adj_r2, joint_group)
+                                     eff_period, bw, fps, lags, lag_unit_ids, best_lag, best_pr2,
+                                     min_rate, min_adj_r2, joint_group, subset)
             else:
                 # lag already computed; reuse its session mode to back-fill the encoding file
                 mode_lag = read_optimal_lag(processed_server, session, predictor,
@@ -730,13 +892,15 @@ def optimal_lag(server, processed_server, sessions, predictors=ALL_PREDICTORS, l
 
 
 def _save_lag(path, session, predictor, use_threshold_crossings, period, bin_width, fps, lags,
-              unit_ids, best_lag, best_pr2, min_rate, min_adj_r2, joint_group='all'):
+              unit_ids, best_lag, best_pr2, min_rate, min_adj_r2, joint_group='all',
+              unit_selection=None):
     """Write per-unit optimal lags + the session mode lag as human-readable JSON.
 
     best_lag / best_pr2 are per-unit arrays (NaN for units left out of the search -- below
     the min_rate threshold, with an edge/empty surrogate, or with a confirming adjusted pR2
     below min_adj_r2); those are written as null and excluded from the mode, which is taken
-    over the kept units.
+    over the kept units.  `unit_selection` is the requested unit-id subset the search was
+    restricted to (recorded as 'all' when None).
     """
     per_unit, kept_lags = [], []
     for uid, bl, bp in zip(unit_ids, best_lag, best_pr2):
@@ -759,6 +923,7 @@ def _save_lag(path, session, predictor, use_threshold_crossings, period, bin_wid
         'mode_lag_s': round(mode_lag, 4),
         'min_rate_hz': min_rate,
         'min_adj_r2': min_adj_r2,
+        'unit_selection': [str(u) for u in unit_selection] if unit_selection else 'all',
         'n_units': len(unit_ids),
         'n_units_kept': len(kept_lags),
         'lag_method': 'interior_ols_sqrt_rate_surrogate_argmax + cv_poisson_pr2_confirm',
@@ -798,13 +963,16 @@ def _encode_at_lag_and_save(path, trials_X, trials_Y, unit_ids, names, session, 
 
 def plot_encoding_traces(processed_server, session, predictor, X, Y, unit_ids, names,
                          requested, bin_width, alpha, use_threshold_crossings=False,
-                         n_samples=600, save=True):
+                         n_samples=600, save=True, results=None, trial_lengths=None):
     """Plot actual vs GLM-predicted firing-rate traces for requested units.
 
     For each requested unit id, refits a Poisson GLM on the full (X, Y) design and plots
     the actual (grey) and predicted (coloured) rate over the first `n_samples` bins, one
-    panel per unit.  Saved as <session>/prehension_plots/encoding_traces_<predictor>[_tx].png.
-    Returns the figure.
+    panel per unit.  When `results` (fit_glms_over_units output aligned to unit_ids) is
+    given, each panel title gives the unit's cross-validated pR2 and adjusted pR2.  When
+    `trial_lengths` (rows per concatenated trial, from pool_encoding) is given, dashed lines
+    mark the boundaries between trials.  Saved as
+    <session>/prehension_plots/encoding_traces_<predictor>[_tx].png.  Returns the figure.
     """
     import warnings
     import matplotlib.pyplot as plt
@@ -814,6 +982,9 @@ def plot_encoding_traces(processed_server, session, predictor, X, Y, unit_ids, n
 
     sel, labels = resolve_neuron_selection(unit_ids, requested)
     t = np.arange(min(n_samples, X.shape[0])) * bin_width
+    # trial boundaries, halfway between the last bin of one trial and the first of the next
+    starts = np.cumsum(trial_lengths)[:-1] if trial_lengths else np.array([], dtype=int)
+    t_bounds = (starts[starts < t.size] - 0.5) * bin_width
     xn, yn = plotting.xy_numsubplots(len(sel))
     fig, axs = plt.subplots(nrows=yn, ncols=xn, figsize=(16, 9), squeeze=False)
     axs = axs.flatten()
@@ -822,9 +993,14 @@ def plot_encoding_traces(processed_server, session, predictor, X, Y, unit_ids, n
             warnings.simplefilter('ignore', ConvergenceWarning)
             model = PoissonRegressor(alpha=alpha, max_iter=300).fit(X, Y[:, i_u])
         pred = model.predict(X)
+        for tb in t_bounds:
+            ax.axvline(tb, color='k', linestyle='--', linewidth=0.6, alpha=0.5)
         ax.plot(t, Y[:t.size, i_u], color='0.6', linewidth=0.8, label='actual')
         ax.plot(t, pred[:t.size], color='tab:red', linewidth=1.0, label='predicted')
-        ax.set_title('unit {}'.format(uid), fontsize=8)
+        title = 'unit {}'.format(uid)
+        if results is not None:
+            title += ': pR$^2$ {:.3f}, adj pR$^2$ {:.3f}'.format(results[i_u][0], results[i_u][1])
+        ax.set_title(title, fontsize=8)
         ax.set_xlabel('Time, s', fontsize=7)
         ax.set_ylabel('Rate, Hz', fontsize=7)
         ax.tick_params(labelsize=6)
@@ -839,4 +1015,107 @@ def plot_encoding_traces(processed_server, session, predictor, X, Y, unit_ids, n
         plotting.savefig(save_dir, 'encoding_traces_{}{}'.format(
             predictor, _suffix(use_threshold_crossings)), fig=fig)
         rs('Saved encoding traces for {} unit(s).'.format(len(sel)))
+    return fig
+
+
+def plot_encoding_pr2_swarm(processed_server, session, pr2_by_predictor,
+                            use_threshold_crossings=False, save=True):
+    """Swarm of the per-unit cross-validated pR2 of every predictor fit in a session.
+
+    `pr2_by_predictor` maps each predictor (x position, in insertion order) to its fitted
+    units' pR2; non-finite values are dropped and each predictor's median is marked.  Saved
+    as <session>/prehension_plots/encoding_pr2_swarm[_tx].png.  Returns the figure.
+    """
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    from ..tools import plotting
+
+    shown = list(pr2_by_predictor)
+    vals = {p: [float(v) for v in pr2_by_predictor[p] if np.isfinite(v)] for p in shown}
+    cat = [p for p in shown for _ in vals[p]]
+    val = [v for p in shown for v in vals[p]]
+
+    fig, ax = plt.subplots(figsize=(max(6, 1.8 * len(shown)), 5))
+    if val:
+        sns.swarmplot(x=cat, y=val, order=shown, ax=ax, color='k', size=4, alpha=0.7)
+    for i, p in enumerate(shown):
+        if vals[p]:
+            med = float(np.median(vals[p]))
+            ax.plot([i - 0.4, i + 0.4], [med] * 2, color='tab:blue', lw=2.0)
+            ax.annotate('med {:.3f}'.format(med), (i, med), textcoords='offset points',
+                        xytext=(6, 2), fontsize=7, color='tab:blue')
+    ax.axhline(0.0, color='0.6', lw=0.8, ls=':')
+    ax.set_xticks(np.arange(len(shown)))
+    ax.set_xticklabels(['{}\nn={}'.format(p, len(vals[p])) for p in shown], fontsize=8)
+    ax.set_xlim(-0.6, len(shown) - 0.4)
+    ax.set_ylabel('Cross-validated pseudo-R$^2$')
+    ax.set_title('{} encoding: per-unit pR$^2$ across predictors'.format(session))
+    sns.despine(fig=fig)
+    fig.tight_layout()
+
+    if save:
+        save_dir = os.path.join(processed_server, session, 'prehension_plots')
+        plotting.savefig(save_dir, 'encoding_pr2_swarm{}'.format(
+            _suffix(use_threshold_crossings)), fig=fig)
+        rs('Saved encoding pR2 swarm for {} predictor(s).'.format(len(shown)))
+    return fig
+
+
+def trials_psd(Z, trial_lengths, bin_width, segment=PSD_SEGMENT):
+    """Welch power spectral density of each column of concatenated per-trial traces.
+
+    Z (n_samples, n_channels) is split back into its trials by `trial_lengths` (pool_encoding),
+    so no spectrum spans two trials.  Each trial's PSD uses mean-detrended Hann segments of
+    `segment` s, zero-padded to that length when the trial is shorter so every trial shares one
+    frequency grid; the trials are then averaged weighted by their length.  Returns
+    (freqs (n_freqs,), psd (n_freqs, n_channels)).
+    """
+    nfft = max(int(round(segment / bin_width)), 2)
+    psd_sum, n_sum, freqs = 0.0, 0, None
+    for seg in np.split(Z, np.cumsum(trial_lengths)[:-1]):
+        n = seg.shape[0]
+        if n < 2:
+            continue
+        freqs, p = scipy.signal.welch(seg, fs=1.0 / bin_width, nperseg=min(nfft, n),
+                                      nfft=nfft, axis=0)
+        psd_sum = psd_sum + p * n
+        n_sum += n
+    if not n_sum:
+        raise ValueError('No trial is long enough for a PSD.')
+    return freqs, psd_sum / n_sum
+
+
+def plot_encoding_psd(processed_server, session, predictor, freqs, psd_units, psd_covariates,
+                      period, joint_group='all', use_threshold_crossings=False, save=True):
+    """Plot the PSDs of a predictor's unit rates and covariates side by side, with medians.
+
+    `psd_units` / `psd_covariates` (n_freqs, n_channels) are from trials_psd on the same
+    `freqs` grid; the left panel shows the units, the right the covariates.  Channels are thin
+    grey lines and their median a thick red one, on a log power axis (the 0 Hz bin, removed by
+    the detrending, is not shown).  Saved as <session>/prehension_plots/
+    encoding_psd_<predictor>[_<period>][_<joint_group>][_tx].png.  Returns the figure.
+    """
+    import matplotlib.pyplot as plt
+    from ..tools import plotting
+
+    f = freqs[1:]
+    fig, axs = plt.subplots(ncols=2, figsize=(12, 5), sharex=True)
+    for ax, kind, psd in zip(axs, ('units', 'covariates'), (psd_units, psd_covariates)):
+        p = psd[1:]
+        ax.semilogy(f, p, color='0.6', linewidth=0.5, alpha=0.6)
+        ax.semilogy(f, np.median(p, axis=1), color='tab:red', linewidth=2.0, label='median')
+        ax.set_xlabel('Frequency, Hz')
+        ax.set_ylabel('Power spectral density')
+        ax.set_title('{} (n={})'.format(kind, p.shape[1]))
+    axs[0].legend(fontsize=8)
+    fig.suptitle('{} {} [{}] {{{}}}: PSD of the fitted traces'.format(
+        session, predictor, period, joint_group))
+    fig.tight_layout(rect=(0, 0, 1, 0.95))
+
+    if save:
+        save_dir = os.path.join(processed_server, session, 'prehension_plots')
+        plotting.savefig(save_dir, 'encoding_psd_{}{}{}{}'.format(
+            predictor, _period_suffix(period), _joint_group_suffix(joint_group),
+            _suffix(use_threshold_crossings)), fig=fig)
+        rs('Saved encoding PSD for {} / {}.'.format(session, predictor))
     return fig

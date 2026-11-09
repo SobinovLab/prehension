@@ -134,7 +134,7 @@ def default_meta_neural_utah():
         'burr_hole': '',
         'depth_um': '',
         'notes': '',
-        'good_neurons': [],   # unit ids used when a figure is run with --only_good
+        'good_neurons': [],   # unit ids used with --units good / --only_good
         'skip_ttl': 0,
         'skip_ttl_last': 0,
         # 0-based indices of spurious intermediate TTL pulses to drop when pairing pulses to
@@ -169,7 +169,7 @@ def default_meta_neural(probe_type):
         'burr_hole': '',
         'depth_um': '',
         'notes': '',
-        'good_neurons': [],   # unit ids to plot when figure_peth is run with --only_good
+        'good_neurons': [],   # unit ids used with --units good / --only_good
         'recording': d['recording_index'] + 1,   # 1-based Open Ephys recording number
         # Optional list of recordings to concatenate into one dataset for a joint
         # spike sort. Empty or a single entry -> the single-recording path above

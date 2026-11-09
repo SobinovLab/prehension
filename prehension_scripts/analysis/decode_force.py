@@ -83,7 +83,8 @@ if __name__ == "__main__":
         "--period", choices=PERIODS, default=DEFAULT_PERIOD, metavar="PERIOD",
         help="Trial sub-period to decode over: 'active_grasp' (the active-touch period, first "
              "grasp -> release; default), 'active_movement' (earliest movement onset -> hand "
-             "retreat) or 'all' (whole trial). Default: {}.".format(DEFAULT_PERIOD))
+             "retreat), 'active_movement_no_grasp' (reach + retreat) or 'all' (whole trial). "
+             "Default: {}.".format(DEFAULT_PERIOD))
     parser.add_argument(
         "--bin_width", type=float, default=None, metavar="SECONDS",
         help="Firing-rate / force bin width. Default: the session kinematic/video period 1/fps.")

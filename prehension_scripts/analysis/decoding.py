@@ -62,9 +62,11 @@ if __name__ == "__main__":
         help="Trial-wise cross-validation folds (whole trials held out). Default: 5.")
     parser.add_argument(
         "--period", choices=PERIODS, default=None, metavar="PERIOD",
-        help="Restrict every trial to a sub-period before decoding: 'all', 'active_movement' or "
-             "'active_grasp'. Default: per target, matching the encoding models "
-             "(joint angles / torques -> active_movement, grasp force -> active_grasp).")
+        help="Restrict every trial to a sub-period before decoding: 'all', 'active_movement', "
+             "'active_grasp' or 'active_movement_no_grasp' (reach + retreat). Default: per "
+             "target, matching the encoding models "
+             "(joint angles -> active_movement_no_grasp, torques -> active_movement, grasp "
+             "force -> active_grasp).")
     parser.add_argument(
         "--bin_width", type=float, default=None, metavar="SECONDS",
         help="Firing-rate / target bin width. Default: the session kinematic/video period 1/fps.")

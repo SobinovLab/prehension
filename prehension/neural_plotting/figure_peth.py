@@ -38,7 +38,7 @@ import scipy.ndimage
 from ..tools import plotting
 from ..tools.cmd_args import resolve_meta_arg
 from ..tools.logs import rs
-from .common.pooling import load_session_trials
+from .common.pooling import load_session_trials, GOOD_UNITS
 from ..neural_processing.common.spikes import (
     ALIGN_TIMEPOINT, GROUP_COLUMN, BEFORE, AFTER, BIN_WIDTH, FILTER_SIGMA,
     fit_session_drift, drift_offset)
@@ -273,7 +273,7 @@ def plot_perievent_histograms(server, processed_server, session, probe_type,
                               group_column=GROUP_COLUMN, before=BEFORE, after=AFTER,
                               bin_width=BIN_WIDTH, filter_sigma=FILTER_SIGMA,
                               skip_ttl=None, skip_ttl_last=None, recording=None,
-                              only_good=False, min_rate=None, modulation_alpha=None,
+                              min_rate=None, modulation_alpha=None,
                               drift_correct=False, use_threshold_crossings=False,
                               save=True, save_dir=None):
     """Plot PETH traces for one session from its NWB and prehension meta.
@@ -285,9 +285,9 @@ def plot_perievent_histograms(server, processed_server, session, probe_type,
         probe_type {str} --- 'neuropixels', 'vprobe', or 'utah'. Retained for a uniform
             interface; the per-session NWB is read via load_session_trials regardless, so
             for 'utah' (or None) the read falls back to meta_neural.json.
-        neuron_ids {list} --- Unit ids to plot; None/empty -> all units.
-        only_good {bool} --- When True and neuron_ids is empty, plot the unit ids
-            listed in meta_neural.json 'good_neurons'.
+        neuron_ids {list} --- Unit ids to plot; None/empty -> all units.  The keyword
+            'good' (GOOD_UNITS) stands for the unit ids listed in meta_neural.json
+            'good_neurons', and 'all' (ALL_UNITS) for every unit.
         min_rate {float} --- Optional average-activity threshold (Hz): drop units
             whose mean firing rate over the aligned window is at or below this.
             None (default) -> meta_neural.json 'min_rate' if present, else no filter.
@@ -342,9 +342,8 @@ def plot_perievent_histograms(server, processed_server, session, probe_type,
     # a remaining count mismatch raises -- it would misalign every later trial and flatten the
     # PETH; inspect it with figure_ttl_alignment.
     session_data = load_session_trials(
-        server, processed_server, session, neuron_ids=neuron_ids, only_good=only_good,
-        skip_ttl=skip_ttl, skip_ttl_last=skip_ttl_last,
-        use_threshold_crossings=use_threshold_crossings)
+        server, processed_server, session, neuron_ids=neuron_ids, skip_ttl=skip_ttl,
+        skip_ttl_last=skip_ttl_last, use_threshold_crossings=use_threshold_crossings)
     meta_neural = session_data['meta_neural']
     min_rate = resolve_meta_arg(min_rate, meta_neural, 'min_rate', None)
     modulation_alpha = resolve_meta_arg(
@@ -352,8 +351,8 @@ def plot_perievent_histograms(server, processed_server, session, probe_type,
     msession, mobject = session_data['trials'], session_data['mobject']
     neuron_selection, neuron_labels = (session_data['neuron_selection'],
                                        session_data['neuron_labels'])
-    if only_good and not neuron_ids:
-        rs('only_good: plotting {} unit(s) from meta_neural.json good_neurons.'.format(
+    if neuron_ids and GOOD_UNITS in neuron_ids:
+        rs('Plotting {} unit(s) incl. meta_neural.json good_neurons.'.format(
             len(neuron_selection)))
     rs('Total {} successful trials with {} units.'.format(
         len(msession), len(session_data['unit_ids'])))

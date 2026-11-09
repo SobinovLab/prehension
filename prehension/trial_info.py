@@ -526,6 +526,9 @@ class TrialInfo():
     def do_torque_files_exist(self):
         return self.does_torque_file_exist() and self.does_torque_nf_file_exist()
 
+    def torque_files_times(self):
+        return [os.path.getmtime(f) for f in (self.torques_filename, self.torques_nf_filename)]
+
     # MANUALLY LABELLED FORCES
     def does_manually_labelled_file_exists(self):
         if not os.path.exists(self.manually_labelled_filename):

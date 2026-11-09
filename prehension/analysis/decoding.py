@@ -50,7 +50,7 @@ from ..tools.decoding import kalman_decode_cv
 from ..neural_processing.common.spikes import FILTER_SIGMA, fit_session_drift, drift_offset
 from ..neural_plotting.common.pooling import load_session_trials
 from .encoding import (
-    _load_predictor, _component_exists, _trial_period_window, DEFAULT_PERIODS, PERIOD_ALL,
+    _load_predictor, _component_exists, _trial_period_windows, DEFAULT_PERIODS, PERIOD_ALL,
     PERIOD_ACTIVE_GRASP)
 
 # Behavioural targets the decoder estimates.  joint_angles / torques are the multi-DOF encoding
@@ -66,8 +66,9 @@ TARGET_LABELS = {
 MAX_SCATTER_POINTS = 5000   # subsample the decoded-vs-actual scatter to at most this many points
 
 # Each target is decoded on the same trial sub-period the encoding models use for that signal
-# (analysis.encoding.DEFAULT_PERIODS): kinematics / torques over the movement; grasp_force is a
-# force, so it follows the encoding force period (active_grasp).  Used when no period is requested.
+# (analysis.encoding.DEFAULT_PERIODS): joint angles over the movement without the grasp, torques
+# over the movement; grasp_force is a force, so it follows the encoding force period
+# (active_grasp).  Used when no period is requested.
 DECODE_DEFAULT_PERIODS = {
     'joint_angles': DEFAULT_PERIODS['joint_angles'],
     'torques': DEFAULT_PERIODS['torques'],
@@ -166,19 +167,13 @@ def pool_decoding_trials(server, processed_server, session, target, bin_width=No
         state = np.column_stack([np.interp(centers, times_b, v) for v in values])
         names = ch_names if names is None else names
 
-        # crop to the requested sub-period (whole trial for PERIOD_ALL); drop trials whose
-        # window is undefined (missing timepoints) or falls outside the trial's bins
-        if period != PERIOD_ALL:
-            window = _trial_period_window(trial, period)
-            if window is None:
-                continue
-            keep = (centers >= window[0]) & (centers <= window[1])
-            if not np.any(keep):
-                continue
-            rate = rate[keep]
-            state = state[keep]
-        trials_obs.append(rate)
-        trials_state.append(state)
+        # crop to the requested sub-period (whole trial for PERIOD_ALL), one segment per period
+        # window; windows that are undefined (missing timepoints) or outside the bins are dropped
+        for t0, t1 in _trial_period_windows(trial, period):
+            keep = (centers >= t0) & (centers <= t1)
+            if np.any(keep):
+                trials_obs.append(rate[keep])
+                trials_state.append(state[keep])
 
     if not trials_obs:
         raise ValueError('No usable trials for target {} in session {}.'.format(target, session))
@@ -269,9 +264,9 @@ def decode_targets(server, processed_server, sessions, targets=DECODE_TARGETS, n
     actual scatter of the held-out samples (z-scored per dimension so multi-dimensional targets
     pool comparably) with the identity line and the median per-dimension R2 / correlation.
     `period` restricts each trial to a sub-period before decoding; None (default) uses each
-    target's encoding period (DECODE_DEFAULT_PERIODS -- kinematics/torques over the movement,
-    grasp force over the grasp).  Figures are saved to <session>/prehension_plots/ unless save is
-    False.  Returns the list of figures.
+    target's encoding period (DECODE_DEFAULT_PERIODS -- joint angles over the movement without
+    the grasp, torques over the movement, grasp force over the grasp).  Figures are saved to
+    <session>/prehension_plots/ unless save is False.  Returns the list of figures.
     """
     found = sessions if sessions else meta_session.find_session_dirs(processed_server)
     tgs = [t for t in DECODE_TARGETS if t in targets]

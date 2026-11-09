@@ -60,10 +60,11 @@ if __name__ == "__main__":
              "Default: {}.".format(MIN_ADJ_R2))
     parser.add_argument(
         "--period", choices=PERIODS, default=None, metavar="PERIOD",
-        help="Which trial sub-period's encoding files to scatter: 'all', 'active_movement' or "
-             "'active_grasp'. Default (per modality): kinematics/torques -> active_movement, "
-             "forces -> active_grasp (so paired predictors may differ in period; pass one "
-             "period for a like-for-like comparison).")
+        help="Which trial sub-period's encoding files to scatter: 'all', 'active_movement', "
+             "'active_grasp' or 'active_movement_no_grasp'. Default (per modality): "
+             "joint angles/velocities -> active_movement_no_grasp, torques and combined groups "
+             "-> active_movement, forces -> active_grasp (so paired predictors may differ in "
+             "period; pass one period for a like-for-like comparison).")
     parser.add_argument(
         "--joint_group", "--joints", dest="joint_group", choices=sorted(JOINT_GROUPS),
         default=DEFAULT_JOINT_GROUP, metavar="GROUP",

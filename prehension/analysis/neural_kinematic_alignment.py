@@ -144,7 +144,7 @@ from ..tools import space_similarity as ss
 from ..neural_processing.common.spikes import FILTER_SIGMA, fit_session_drift, drift_offset
 from ..neural_plotting.common.pooling import load_session_trials
 from .encoding import (
-    _load_predictor, _component_exists, _trial_period_window, _suffix, _joint_group_suffix,
+    _load_predictor, _component_exists, _trial_period_windows, _suffix, _joint_group_suffix,
     JOINT_GROUPS, DEFAULT_JOINT_GROUP, PERIOD_ALL, PERIOD_ACTIVE_MOVEMENT)
 
 SPACE_SIMILARITY_SUBDIR = 'space_similarity'
@@ -520,7 +520,7 @@ def pool_alignment_trials(server, processed_server, session, signals, bin_width=
     and resamples every behavioural signal's channels onto the same bin centres, over the
     signals' overlapping time range (seconds-since-TTL frame).  The signals are concatenated in
     order into one behavioural design, one block per signal.  `period` optionally crops each
-    trial to a sub-period (_trial_period_window).  Returns
+    trial to a sub-period (_trial_period_windows; one segment per window).  Returns
     (trials_X, trials_Y, unit_ids, block_names, block_sizes, bin_width, fps): per-trial lists of
     (n_bins_i, n_units) and (n_bins_i, sum_channels); block_names is a list of (signal, channel
     names) and block_sizes the per-signal channel counts (the block structure of Y).
@@ -589,17 +589,12 @@ def pool_alignment_trials(server, processed_server, session, signals, bin_width=
                 session, trial.trial_number, signals, sizes_this, block_sizes))
             continue
 
-        # crop to the requested sub-period (whole trial for PERIOD_ALL)
-        if period != PERIOD_ALL:
-            window = _trial_period_window(trial, period)
-            if window is None:
-                continue
-            keep = (centers >= window[0]) & (centers <= window[1])
-            if not np.any(keep):
-                continue
-            rate, design = rate[keep], design[keep]
-        trials_X.append(rate)
-        trials_Y.append(design)
+        # crop to the requested sub-period (whole trial for PERIOD_ALL), one segment per window
+        for t0, t1 in _trial_period_windows(trial, period):
+            keep = (centers >= t0) & (centers <= t1)
+            if np.any(keep):
+                trials_X.append(rate[keep])
+                trials_Y.append(design[keep])
 
     if not trials_X:
         raise ValueError('No usable trials for signals {} in session {}.'.format(signals, session))

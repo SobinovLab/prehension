@@ -95,7 +95,8 @@ def fit_poisson_glm_cv(X, y, n_folds=5, alpha=1e-4, max_predictors=None, seed=No
     maximum-likelihood fit) is fit on the training fold, and the held-out pseudo-R2 is
     computed.  Returns (pr2, adj_pr2, pr2_per_fold, fit_info): pr2 the mean held-out
     pseudo-R2 over folds, adj_pr2 that adjusted for the number of predictors used, and
-    fit_info the fit specification actually used (for provenance in the saved output).
+    fit_info the fit specification actually used (for provenance in the saved output),
+    including 'selected_columns', the column indices of X used in each fold.
     """
     import warnings
     from sklearn.exceptions import ConvergenceWarning
@@ -106,7 +107,7 @@ def fit_poisson_glm_cv(X, y, n_folds=5, alpha=1e-4, max_predictors=None, seed=No
     y = np.asarray(y, dtype=float)
     n_samples, n_features = X.shape
 
-    pr2_per_fold = []
+    pr2_per_fold, selected = [], []
     n_used = n_features
     # Some units' lbfgs / coordinate-descent fits do not fully converge within max_iter; that
     # ConvergenceWarning is expected across many per-unit fits and is suppressed so it does not
@@ -116,6 +117,7 @@ def fit_poisson_glm_cv(X, y, n_folds=5, alpha=1e-4, max_predictors=None, seed=No
         for train, test in KFold(n_splits=n_folds, shuffle=True, random_state=seed).split(X):
             cols = select_predictors(X[train], y[train], max_predictors, seed)
             n_used = len(cols)
+            selected.append([int(c) for c in cols])
             model = PoissonRegressor(alpha=alpha, max_iter=300)
             model.fit(X[train][:, cols], y[train])
             pr2_per_fold.append(poisson_pr2(y[test], model.predict(X[test][:, cols])))
@@ -124,7 +126,7 @@ def fit_poisson_glm_cv(X, y, n_folds=5, alpha=1e-4, max_predictors=None, seed=No
     adj = adjusted_pr2(pr2, n_samples, n_used)
     fit_info = {'model': 'poisson_glm', 'regularization': 'l2', 'alpha': alpha,
                 'max_predictors': max_predictors, 'n_predictors': int(n_used),
-                'n_folds': n_folds, 'n_samples': int(n_samples)}
+                'n_folds': n_folds, 'n_samples': int(n_samples), 'selected_columns': selected}
     return pr2, adj, pr2_per_fold, fit_info
 
 

@@ -63,6 +63,9 @@ XCORR_FILTER_SIGMA = 0.0   # s, SD of the Gaussian rate smoothing; 0 -> unsmooth
 FORCE_ACTIVE_FRACTION = 0.05   # active-grasp threshold, fraction of the trial's peak force
 MIN_CORE_BINS = 3          # skip a trial whose active-force period spans fewer bins
 
+# Keyword in a unit-id list (e.g. --units good) standing for meta_neural 'good_neurons'.
+GOOD_UNITS = 'good'
+
 
 def session_neural_context(server, processed_server, session, use_threshold_crossings=False):
     """Resolve a session's neural source NWB + meta_neural, tolerant of non-probe sessions.
@@ -79,16 +82,42 @@ def session_neural_context(server, processed_server, session, use_threshold_cros
     nwb_path = resolve_neural_nwb_path(processed_server, session, use_threshold_crossings)
     rserv = os.path.join(server, session)
     pserv = os.path.join(processed_server, session)
+    return nwb_path, load_session_meta_neural(server, processed_server, session), rserv, pserv
+
+
+def load_session_meta_neural(server, processed_server, session):
+    """A session's meta_neural, tolerant of non-probe sessions (see session_neural_context)."""
     try:
         probe_type = probe.probe_type_from_meta(server, processed_server, session)
     except ValueError:
         probe_type = None
     if probe_type is not None:
-        meta_neural = config.load_meta_neural(processed_server, session)
-    else:
-        meta_path = config.meta_neural_path(processed_server, session)
-        meta_neural = io.load_json(meta_path) if os.path.exists(meta_path) else {}
-    return nwb_path, meta_neural, rserv, pserv
+        return config.load_meta_neural(processed_server, session)
+    meta_path = config.meta_neural_path(processed_server, session)
+    return io.load_json(meta_path) if os.path.exists(meta_path) else {}
+
+
+def expand_good_units(neuron_ids, meta_neural, session):
+    """Replace the GOOD_UNITS keyword in a unit-id list with meta_neural 'good_neurons'.
+
+    Any other ids in the list are kept (order-preserving, de-duplicated by their string form,
+    as CLI ids are strings and JSON ids may be ints), so 'good' can be combined with explicit
+    ids.  A list without the keyword (or None/empty) is returned unchanged.  Raises ValueError
+    when the keyword is used but 'good_neurons' is empty.
+    """
+    if not neuron_ids or GOOD_UNITS not in neuron_ids:
+        return neuron_ids
+    good = meta_neural.get('good_neurons') or []
+    if not good:
+        raise ValueError("Unit keyword '{}' used but meta_neural.json 'good_neurons' is empty "
+                         "for session {}.".format(GOOD_UNITS, session))
+    expanded, seen = [], set()
+    for uid in neuron_ids:
+        for u in (good if uid == GOOD_UNITS else [uid]):
+            if str(u) not in seen:
+                seen.add(str(u))
+                expanded.append(u)
+    return expanded
 
 
 def pair_pulses_to_trials(events_time, msession, skip_ttl=0, skip_ttl_last=0,
@@ -149,7 +178,9 @@ def load_session_trials(server, processed_server, session, align_key=None,
             trial ('tps' is None).
         successful_only {bool} --- Keep only the trials flagged successful (default True).
         neuron_ids {list} --- Unit ids to select; None/empty -> all units, or the
-            meta_neural 'good_neurons' with only_good.
+            meta_neural 'good_neurons' with only_good.  The GOOD_UNITS keyword ('good') in
+            the list stands for the 'good_neurons' (expand_good_units), and ALL_UNITS ('all')
+            for every unit (resolve_neuron_selection).
         only_good {bool} --- When neuron_ids is empty, select meta_neural 'good_neurons'.
         skip_ttl, skip_ttl_last {int} --- Leading / trailing pairing offsets. None ->
             meta_neural.json, then 0.
@@ -172,10 +203,8 @@ def load_session_trials(server, processed_server, session, align_key=None,
         server, processed_server, session, use_threshold_crossings)
 
     if only_good and not neuron_ids:
-        neuron_ids = meta_neural.get('good_neurons') or []
-        if not neuron_ids:
-            raise ValueError("only_good set but meta_neural.json 'good_neurons' is empty for "
-                             "session {}.".format(session))
+        neuron_ids = [GOOD_UNITS]
+    neuron_ids = expand_good_units(neuron_ids, meta_neural, session)
 
     skip_ttl = resolve_meta_arg(skip_ttl, meta_neural, 'skip_ttl', 0)
     skip_ttl_last = resolve_meta_arg(skip_ttl_last, meta_neural, 'skip_ttl_last', 0)
