@@ -63,8 +63,10 @@ XCORR_FILTER_SIGMA = 0.0   # s, SD of the Gaussian rate smoothing; 0 -> unsmooth
 FORCE_ACTIVE_FRACTION = 0.05   # active-grasp threshold, fraction of the trial's peak force
 MIN_CORE_BINS = 3          # skip a trial whose active-force period spans fewer bins
 
-# Keyword in a unit-id list (e.g. --units good) standing for meta_neural 'good_neurons'.
+# Keywords in a unit-id list (e.g. --units good) standing for a meta_neural.json unit list.
 GOOD_UNITS = 'good'
+MODULATED_UNITS = 'modulated'
+UNIT_KEYWORDS = {GOOD_UNITS: 'good_neurons', MODULATED_UNITS: 'modulated_neurons'}
 
 
 def session_neural_context(server, processed_server, session, use_threshold_crossings=False):
@@ -97,23 +99,32 @@ def load_session_meta_neural(server, processed_server, session):
     return io.load_json(meta_path) if os.path.exists(meta_path) else {}
 
 
-def expand_good_units(neuron_ids, meta_neural, session):
-    """Replace the GOOD_UNITS keyword in a unit-id list with meta_neural 'good_neurons'.
+def has_unit_keyword(neuron_ids):
+    """Whether a unit-id list holds any UNIT_KEYWORDS keyword ('good', 'modulated')."""
+    return bool(neuron_ids) and any(k in neuron_ids for k in UNIT_KEYWORDS)
 
-    Any other ids in the list are kept (order-preserving, de-duplicated by their string form,
-    as CLI ids are strings and JSON ids may be ints), so 'good' can be combined with explicit
-    ids.  A list without the keyword (or None/empty) is returned unchanged.  Raises ValueError
-    when the keyword is used but 'good_neurons' is empty.
+
+def expand_unit_keywords(neuron_ids, meta_neural, session):
+    """Replace the UNIT_KEYWORDS in a unit-id list with their meta_neural.json unit lists.
+
+    'good' (GOOD_UNITS) stands for 'good_neurons' and 'modulated' (MODULATED_UNITS) for
+    'modulated_neurons'.  Any other ids in the list are kept (order-preserving, de-duplicated
+    by their string form, as CLI ids are strings and JSON ids may be ints), so keywords can be
+    combined with each other and with explicit ids.  A list without a keyword (or None/empty)
+    is returned unchanged.  Raises ValueError when a keyword is used but its meta_neural list
+    is absent or empty.
     """
-    if not neuron_ids or GOOD_UNITS not in neuron_ids:
+    if not has_unit_keyword(neuron_ids):
         return neuron_ids
-    good = meta_neural.get('good_neurons') or []
-    if not good:
-        raise ValueError("Unit keyword '{}' used but meta_neural.json 'good_neurons' is empty "
-                         "for session {}.".format(GOOD_UNITS, session))
     expanded, seen = [], set()
     for uid in neuron_ids:
-        for u in (good if uid == GOOD_UNITS else [uid]):
+        ids = [uid]
+        if uid in UNIT_KEYWORDS:
+            ids = meta_neural.get(UNIT_KEYWORDS[uid]) or []
+            if not ids:
+                raise ValueError("Unit keyword '{}' used but meta_neural.json '{}' is absent or "
+                                 "empty for session {}.".format(uid, UNIT_KEYWORDS[uid], session))
+        for u in ids:
             if str(u) not in seen:
                 seen.add(str(u))
                 expanded.append(u)
@@ -178,9 +189,10 @@ def load_session_trials(server, processed_server, session, align_key=None,
             trial ('tps' is None).
         successful_only {bool} --- Keep only the trials flagged successful (default True).
         neuron_ids {list} --- Unit ids to select; None/empty -> all units, or the
-            meta_neural 'good_neurons' with only_good.  The GOOD_UNITS keyword ('good') in
-            the list stands for the 'good_neurons' (expand_good_units), and ALL_UNITS ('all')
-            for every unit (resolve_neuron_selection).
+            meta_neural 'good_neurons' with only_good.  The keywords 'good' and 'modulated'
+            in the list stand for meta_neural 'good_neurons' / 'modulated_neurons'
+            (expand_unit_keywords), and ALL_UNITS ('all') for every unit
+            (resolve_neuron_selection).
         only_good {bool} --- When neuron_ids is empty, select meta_neural 'good_neurons'.
         skip_ttl, skip_ttl_last {int} --- Leading / trailing pairing offsets. None ->
             meta_neural.json, then 0.
@@ -204,7 +216,7 @@ def load_session_trials(server, processed_server, session, align_key=None,
 
     if only_good and not neuron_ids:
         neuron_ids = [GOOD_UNITS]
-    neuron_ids = expand_good_units(neuron_ids, meta_neural, session)
+    neuron_ids = expand_unit_keywords(neuron_ids, meta_neural, session)
 
     skip_ttl = resolve_meta_arg(skip_ttl, meta_neural, 'skip_ttl', 0)
     skip_ttl_last = resolve_meta_arg(skip_ttl_last, meta_neural, 'skip_ttl_last', 0)

@@ -55,16 +55,16 @@ import numpy as np
 import scipy.signal
 
 from ..tools import io, filters
-from ..tools.constants import DISTAL_DOFS, PROXIMAL_DOFS, ALL_DOFS
 from ..tools.logs import rs, ws
 from ..tools.stats import run_pca
 from ..tools.encoding import fit_glms_over_units
 from ..neural_processing.common.spikes import smooth_rate, resolve_neuron_selection, ALL_UNITS
 from ..neural_plotting.common.behaviour import get_timepoint
 from ..neural_plotting.common.pooling import (
-    load_session_trials, load_session_meta_neural, expand_good_units, GOOD_UNITS)
+    load_session_trials, load_session_meta_neural, expand_unit_keywords, has_unit_keyword)
 from . import behavior_pooling
-from .encoding_predictor_sets import unit_predictor_sets, compare_modality_predictors
+from .encoding_predictor_sets import (
+    unit_predictor_sets, saved_predictor_sets, compare_modality_predictors, MIN_PR2)
 
 # Predictor signals the GLM supports.  joint_velocity is derived from the joint angles
 # (tools.filters.joint_velocity); the rest load a per-trial signal CSV via SIGNAL_SPECS.
@@ -91,14 +91,20 @@ RA_DOF_PREDICTORS = ('joint_angles', 'joint_velocity', 'torques')
 # is an explicit list of DOF names from tools.constants, applied identically to all three.
 #   'hand'     -- the distal DOFs (wrist + thumb + fingers; constants.DISTAL_DOFS)
 #   'proximal' -- the shoulder + elbow DOFs (constants.PROXIMAL_DOFS)
+#   'digits'   -- the digit DOFs only (thumb + fingers, no wrist; constants.DIGIT_DOFS)
 #   'all'      -- every independent right-arm DOF (constants.ALL_DOFS); i.e. the previous
 #                 behaviour, still ignoring the dependent '_d' and thorax / object columns.
 # The 'all' group keeps the historic ra_* (non-_d) pattern filter, so its output is unchanged and
 # its files stay unsuffixed (_joint_group_suffix); 'hand' is the default (JOINT_GROUPS order aside).
-JOINT_GROUPS = {'hand': DISTAL_DOFS, 'proximal': PROXIMAL_DOFS, 'all': ALL_DOFS}
-DEFAULT_JOINT_GROUP = 'hand'
+# The map itself lives in tools.filters (shared with the figures); re-exported here so the
+# analysis modules and CLIs keep importing it from analysis.encoding.
+JOINT_GROUPS = filters.JOINT_GROUPS
+DEFAULT_JOINT_GROUP = filters.DEFAULT_JOINT_GROUP
 
 ENCODING_SUBDIR = 'encoding'
+
+# pooled_figures/<this> subfolder of the figures drawn for several sessions together
+POOLED_FIGURE_NAME = 'encoding'
 
 # SD (s) of the Gaussian smoothing of the binned rate before fitting; 0 -> unsmoothed counts
 # (the Poisson GLM models the binned spike rate directly).
@@ -163,7 +169,8 @@ def _joint_group_suffix(joint_group):
     """Filename suffix identifying the joint group; the default 'all' group -> '' (unsuffixed).
 
     Keeping 'all' unsuffixed means the previous (all-DOF) outputs keep their names, and only the
-    restricted groups ('hand', 'proximal') get a distinguishing suffix so groups never clobber.
+    restricted groups ('hand', 'proximal', 'digits') get a distinguishing suffix so groups never
+    clobber.
     """
     return '' if not joint_group or joint_group == 'all' else '_{}'.format(joint_group)
 
@@ -221,9 +228,9 @@ def _filter_ra_dofs(predictor, names, values, joint_group='all'):
     the dependent (coupled) coordinates; the encoding uses only the independent right-arm joint
     coordinates -- channel names starting 'ra_' and not ending '_d'.  `joint_group` further
     restricts those to a group from JOINT_GROUPS ('hand' -> the distal DOFs, 'proximal' -> the
-    shoulder + elbow DOFs); 'all' keeps every independent ra_ DOF (the historic behaviour).  The
-    same group is applied to positions, velocities and torques (they share these DOFs).  `values`
-    is (n_channels, n_times).  Predictors not in RA_DOF_PREDICTORS are returned unchanged.
+    shoulder + elbow DOFs, 'digits' -> thumb + fingers without the wrist); 'all' keeps every
+    independent ra_ DOF (the historic behaviour).  The same group is applied to positions,
+    velocities and torques (they share these DOFs).  `values` is (n_channels, n_times).  Predictors not in RA_DOF_PREDICTORS are returned unchanged.
     """
     if predictor not in RA_DOF_PREDICTORS:
         return names, values
@@ -466,9 +473,17 @@ def read_optimal_lag(processed_server, session, predictor, use_threshold_crossin
 def _save_encoding(path, session, predictor, use_threshold_crossings, period, bin_width, fps,
                    lag, n_folds, alpha, max_predictors, n_pcs, names, unit_ids, results,
                    joint_group='all', filter_sigma=FILTER_SIGMA):
-    """Write the per-unit encoding performance + full fit spec as human-readable JSON."""
+    """Write the per-unit encoding performance + full fit spec as human-readable JSON.
+
+    With `max_predictors`, each unit also records its lasso-selected channels as
+    'selected_predictors' {channel: number of CV folds that kept it} (_selected_counts), so the
+    predictor-set comparison can be redrawn from the file (plot_saved_encoding).
+    """
     units = [{'unit_id': str(uid), 'pr2': _round(r[0]), 'adj_pr2': _round(r[1])}
              for uid, r in zip(unit_ids, results)]
+    if max_predictors:
+        for u, r in zip(units, results):
+            u['selected_predictors'] = _selected_counts(r, names)
     n_predictors = int(results[0][3]['n_predictors']) if results else 0
     n_samples = int(results[0][3]['n_samples']) if results else 0
     io.save_json({
@@ -512,7 +527,8 @@ def encoding_models(server, processed_server, sessions, predictors=ALL_PREDICTOR
                     alpha=1e-4, max_predictors=None, n_pcs=None, bin_width=None,
                     units=None, plot_units=None, use_threshold_crossings=False, processes=1,
                     overwrite=False, period=None, joint_group=DEFAULT_JOINT_GROUP,
-                    filter_sigma=FILTER_SIGMA, lag=None, psd=False):
+                    filter_sigma=FILTER_SIGMA, lag=None, psd=False, plot_traces=False,
+                    min_pr2=MIN_PR2, name=None):
     """Fit and save Poisson GLM encoding models for each session and predictor.
 
     For every session and predictor, applies `lag` (s; positive = covariate follows the firing
@@ -521,11 +537,23 @@ def encoding_models(server, processed_server, sessions, predictors=ALL_PREDICTOR
     fits a cross-validated Poisson GLM per unit (tools.encoding.fit_glms_over_units) and
     saves the per-unit pR2 / adjusted-pR2 and the full fit specification to
     encoding/encoding_<predictor>[_<period>][_<joint_group>][_tx].json.  When plot_units is
-    given, the actual vs predicted firing-rate traces of those units are also plotted, titled
-    with their pR2 / adjusted pR2 (see plot_encoding_traces), plus one swarm per session of
-    the fitted units' pR2 for every predictor fit (plot_encoding_pr2_swarm).  A predictor
-    with no usable data in a session is skipped with a warning; existing outputs are skipped
-    unless overwrite.
+    given, a swarm of the fitted units' pR2 for every predictor fit is plotted
+    (plot_encoding_pr2_swarm), and, only when `plot_traces` is also set, the actual vs
+    predicted firing-rate traces of those units, titled with their pR2 / adjusted pR2 (see
+    plot_encoding_traces; one figure per session and predictor).  A predictor with no usable
+    data in a session is skipped with a warning; existing outputs are skipped unless
+    overwrite.
+
+    The pR2 swarm and the predictor-set figures below are drawn once, after every session is
+    fit: for a single session as before, saved to <session>/prehension_plots; for several,
+    together with one column of subplots per session, saved to
+    <processed_server>/pooled_figures/encoding with their names prefixed by `name` (the
+    --sessions string; defaults to a stub built from the sessions plotted).  Several sessions
+    also get pooled summaries there: every session's units in one pR2 swarm per predictor,
+    coloured by session (plot_encoding_pr2_pooled), the digit distances computed on the
+    pooled units with the null shuffled across them (encoding_digit_distance_pooled), and,
+    per predictor, a swarm of every session's percent of encoded units with a lasso-selected
+    predictor on each digit, one dot per session (encoding_digit_percent).
 
     When `psd`, the power spectral density of every unit's rate and every covariate channel is
     computed on exactly the traces the GLM is fit on (filtered, lagged, period-cropped, after
@@ -546,27 +574,34 @@ def encoding_models(server, processed_server, sessions, predictors=ALL_PREDICTOR
     optimal lag of every predictor but does not change the output name.
 
     `joint_group` restricts the per-DOF predictors (positions, velocities, torques) to a joint
-    group (JOINT_GROUPS): 'hand' (the default; distal DOFs), 'proximal' (shoulder + elbow) or
-    'all' (every independent right-arm DOF -- the previous behaviour).  The group is recorded in
-    each output file and, unless 'all', appended to its name, so groups never clobber; the lag
+    group (JOINT_GROUPS): 'hand' (the default; distal DOFs), 'proximal' (shoulder + elbow),
+    'digits' (thumb + fingers, no wrist) or 'all' (every independent right-arm DOF -- the
+    previous behaviour).  The group is recorded in each output file and, unless 'all', appended
+    to its name, so groups never clobber; the lag
     read is the one saved for the same group.  Force predictors are unaffected by the group.
 
     When `units` and/or `plot_units` are given, only those unit ids are fit (the union of the
     two, so every requested / plotted unit has its fit) and the result is reported to the log
     but NOT saved: the encoding JSON is neither checked for existence nor written, so a subset
     of units can be (re)computed, inspected and plotted without regenerating or clobbering the
-    full-session file.  The keyword 'good' (GOOD_UNITS) in `units` / `plot_units` stands for
-    each session's meta_neural.json 'good_neurons', and 'all' (ALL_UNITS) for every unit (so
-    plot_units=['all'] fits and plots every unit, still without saving).
+    full-session file.  The keywords 'good' and 'modulated' in `units` / `plot_units` stand
+    for each session's meta_neural.json 'good_neurons' / 'modulated_neurons', and 'all'
+    (ALL_UNITS) for every unit (so plot_units=['all'] fits and plots every unit, still without
+    saving).
 
     When more than one predictor is given with `max_predictors`, each unit's lasso-selected
     predictor sets are also compared across the predictors fit in the session, by digit
     (encoding_predictor_sets.compare_modality_predictors): a histogram of the number of units
     with each digit among their predictors, per predictor, and, for every pair of predictors,
     swarms of the per-unit minimum and Hausdorff digit distances against a unit-shuffled null.
-    Predictors skipped because their output exists are left out (use overwrite).  Not done with
-    `n_pcs` (principal components have no digit).
+    Only units whose cross-validated pR2 for a predictor is at least `min_pr2` (MIN_PR2 by
+    default; None keeps every unit) enter that predictor's digit mapping, so a pair of
+    predictors is compared on the units that pass in both.  Predictors skipped because their
+    output exists are left out (use overwrite).  Not done with `n_pcs` (principal components
+    have no digit).
     """
+    if plot_traces and not plot_units:
+        ws('plot_traces needs plot_units (the units to plot); no traces are plotted.')
     compare_sets = len(predictors) > 1 and bool(max_predictors)
     if len(predictors) > 1 and not max_predictors:
         ws('The predictor-set comparison across modalities needs max_predictors; not done.')
@@ -574,8 +609,11 @@ def encoding_models(server, processed_server, sessions, predictors=ALL_PREDICTOR
         ws('Principal-component predictors have no digit; the predictor-set comparison is '
            'not done with n_pcs.')
         compare_sets = False
+    # per-session results of the figures drawn once after the loop (one column per session)
+    pr2_by_session = {}     # session -> {predictor: per-unit pR2}
+    sets_by_session = {}    # session -> {predictor: per-unit lasso-selected predictor sets}
     for session in sessions:
-        # the 'good' keyword expands to this session's meta_neural good_neurons
+        # the 'good' / 'modulated' keywords expand to this session's meta_neural unit lists
         try:
             s_units = _session_units(server, processed_server, session, units)
             s_plot_units = _session_units(server, processed_server, session, plot_units)
@@ -644,26 +682,148 @@ def encoding_models(server, processed_server, sessions, predictors=ALL_PREDICTOR
                         '; predictors: ' + _selected_predictors(r, names) if max_predictors
                         else ''))
             if compare_sets:
-                predictor_sets[predictor] = unit_predictor_sets(unit_ids, names, results)
+                predictor_sets[predictor] = unit_predictor_sets(unit_ids, names, results,
+                                                                min_pr2)
+                rs('  {} / {}: {} / {} unit(s) with pR2 >= {} enter the predictor-set '
+                   'comparison.'.format(session, predictor, len(predictor_sets[predictor]),
+                                        len(unit_ids), min_pr2))
             if not subset:
                 _save_encoding(out, session, predictor, use_threshold_crossings, eff_period,
                                bin_width_used, fps, p_lag, n_folds, alpha, max_predictors,
                                n_pcs_used, names, unit_ids, results, joint_group, filter_sigma)
             if s_plot_units:
-                plot_encoding_traces(processed_server, session, predictor, X, Y, unit_ids,
-                                     names, s_plot_units, bin_width_used, alpha,
-                                     use_threshold_crossings, results=results,
-                                     trial_lengths=trial_lengths)
+                if plot_traces:
+                    plot_encoding_traces(processed_server, session, predictor, X, Y, unit_ids,
+                                         names, s_plot_units, bin_width_used, alpha,
+                                         use_threshold_crossings, results=results,
+                                         trial_lengths=trial_lengths)
                 pr2_by_predictor[predictor] = [r[0] for r in results]
         if pr2_by_predictor:
-            plot_encoding_pr2_swarm(processed_server, session, pr2_by_predictor,
-                                    use_threshold_crossings)
+            pr2_by_session[session] = pr2_by_predictor
         if len(predictor_sets) > 1:
-            compare_modality_predictors(
-                os.path.join(processed_server, session, 'prehension_plots'), session,
-                predictor_sets, '{}{}{}'.format(_period_suffix(period),
-                                                _joint_group_suffix(joint_group),
-                                                _suffix(use_threshold_crossings)))
+            sets_by_session[session] = predictor_sets
+    _plot_summaries(processed_server, pr2_by_session, sets_by_session, period, joint_group,
+                    use_threshold_crossings, name)
+
+
+def _plot_summaries(processed_server, pr2_by_session, sets_by_session, period, joint_group,
+                    use_threshold_crossings, name=None):
+    """Draw the figures summarizing every session at once (one column per session).
+
+    `processed_server` {str} --- the processed data root (for the save folders).
+    `pr2_by_session` {dict} --- session -> {predictor: per-unit pR2}; empty -> no pR2 figure.
+    `sets_by_session` {dict} --- session -> {predictor: unit_predictor_sets output}, only
+    sessions with at least two predictors; empty -> no predictor-set comparison.
+    `period` {str} --- the requested period (None -> per-predictor defaults), for file names.
+    `joint_group` {str} --- the joint group, for file names.
+    `use_threshold_crossings` {bool} --- the neural source, for the '_tx' file suffix.
+    `name` {str} --- file-name stub of several-session figures (_figure_target).
+    Draws the pR2 swarm (plot_encoding_pr2_swarm), with several sessions also its pooled
+    version (plot_encoding_pr2_pooled), and the predictor-set comparison
+    (compare_modality_predictors).
+    """
+    if pr2_by_session:
+        plot_encoding_pr2_swarm(processed_server, pr2_by_session, use_threshold_crossings,
+                                name=name)
+        if len(pr2_by_session) > 1:
+            plot_encoding_pr2_pooled(processed_server, pr2_by_session,
+                                     use_threshold_crossings, name=name)
+    if sets_by_session:
+        save_dir, prefix = _figure_target(processed_server, list(sets_by_session), name)
+        compare_modality_predictors(
+            save_dir, sets_by_session, '{}{}{}'.format(_period_suffix(period),
+                                                       _joint_group_suffix(joint_group),
+                                                       _suffix(use_threshold_crossings)),
+            prefix=prefix)
+
+
+def plot_saved_encoding(server, processed_server, sessions, predictors=ALL_PREDICTORS,
+                        units=None, use_threshold_crossings=False, period=None,
+                        joint_group=DEFAULT_JOINT_GROUP, min_pr2=MIN_PR2, name=None):
+    """Redraw the encoding summary figures from the saved encoding JSONs, without fitting.
+
+    `server` {str} --- the raw data root (to read meta_neural for the unit keywords).
+    `processed_server` {str} --- the processed data root holding <session>/encoding/.
+    `sessions` {list} --- the sessions to plot.
+    `predictors` {list} --- the predictors whose files are read.
+    `units` {list} --- unit ids to restrict to (the 'good' / 'modulated' / 'all' keywords
+    as in encoding_models); None -> every unit in the file.
+    `use_threshold_crossings` {bool} --- read the threshold-crossing ('_tx') files.
+    `period` {str} --- the period of the files (None -> each predictor's DEFAULT_PERIODS).
+    `joint_group` {str} --- the joint group of the files.
+    `min_pr2` {float} --- pR2 a unit needs to enter the predictor-set comparison.
+    `name` {str} --- file-name stub of several-session figures (_figure_target).
+    Reads encoding/encoding_<predictor>[...].json of every session and predictor (missing
+    files are skipped with a warning) and draws the same figures encoding_models does after
+    fitting (_plot_summaries): the per-unit pR2 swarm of every unit read and, for sessions
+    with at least two predictors whose files hold the lasso-selected predictors (fit with
+    max_predictors, saved since 'selected_predictors' was added; not with n_pcs), the
+    predictor-set comparison by digit.  Several sessions are drawn together, one column per
+    session, plus the pooled summaries.
+    """
+    pr2_by_session, sets_by_session = {}, {}
+    for session in sessions:
+        try:
+            s_units = _session_units(server, processed_server, session, units)
+        except Exception as e:  # noqa: BLE001
+            ws('Skipping session {}: {}'.format(session, e))
+            continue
+        keep = None if not s_units or ALL_UNITS in s_units else {str(u) for u in s_units}
+        pr2_by_predictor, predictor_sets = {}, {}
+        for predictor in predictors:
+            eff_period = resolve_period(predictor, period)
+            path = encoding_json_path(processed_server, session, predictor,
+                                      use_threshold_crossings, eff_period, joint_group)
+            if not os.path.exists(path):
+                ws('  {} / {} [{}] {{{}}}: no {}; not plotted.'.format(
+                    session, predictor, eff_period, joint_group, os.path.basename(path)))
+                continue
+            saved = io.load_json(path)
+            saved_units = [u for u in saved['units'] if keep is None or u['unit_id'] in keep]
+            pr2_by_predictor[predictor] = [np.nan if u['pr2'] is None else u['pr2']
+                                           for u in saved_units]
+            rs('  {} / {} [{}] {{{}}}: read {} unit(s) from {}.'.format(
+                session, predictor, eff_period, joint_group, len(saved_units),
+                os.path.basename(path)))
+            if saved.get('n_pcs') or not all('selected_predictors' in u for u in saved_units):
+                continue
+            predictor_sets[predictor] = saved_predictor_sets(saved_units, saved['n_folds'],
+                                                             min_pr2)
+            rs('  {} / {}: {} / {} unit(s) with pR2 >= {} enter the predictor-set '
+               'comparison.'.format(session, predictor, len(predictor_sets[predictor]),
+                                    len(saved_units), min_pr2))
+        if pr2_by_predictor:
+            pr2_by_session[session] = pr2_by_predictor
+        if len(predictor_sets) > 1:
+            sets_by_session[session] = predictor_sets
+        elif len(predictors) > 1 and len(pr2_by_predictor) > 1:
+            ws('  {}: fewer than two predictors have saved lasso-selected predictors (refit '
+               'with --max_predictors); no predictor-set comparison.'.format(session))
+    if not pr2_by_session:
+        ws('No saved encoding found for the requested sessions / predictors; nothing plotted.')
+        return
+    _plot_summaries(processed_server, pr2_by_session, sets_by_session, period, joint_group,
+                    use_threshold_crossings, name)
+
+
+def _figure_target(processed_server, sessions, name=None):
+    """Folder and file-name prefix of an encoding figure drawn for `sessions` together.
+
+    `processed_server` {str} --- the processed data root.
+    `sessions` {list} --- the sessions plotted in the figure.
+    `name` {str} --- the pooled file-name stub (the --sessions string); None -> built from
+    `sessions` (cmd_args.sessions_name_stub).
+    One session -> (<session>/prehension_plots, ''), its files named as before; several ->
+    (<processed_server>/pooled_figures/encoding, '<name>_'), as the other pooled figures
+    (resolve_pooled_save_dir).
+    """
+    from ..tools.cmd_args import sessions_name_stub
+    from ..neural_plotting.common.traces import resolve_session_save_dir, resolve_pooled_save_dir
+
+    if len(sessions) == 1:
+        return resolve_session_save_dir(processed_server, sessions[0], True), ''
+    return (resolve_pooled_save_dir(processed_server, POOLED_FIGURE_NAME, True),
+            '{}_'.format(name or sessions_name_stub(sessions)))
 
 
 def _report_fit_spec(bin_width_arg, bin_width, fps, filter_sigma, lag, lag_arg,
@@ -700,20 +860,33 @@ def _selected_predictors(result, names):
     so each channel is listed with the number of folds that kept it (most often kept first,
     then in design order).
     """
+    n_folds = len(result[3]['selected_columns'])
+    return ', '.join('{} ({}/{})'.format(name, count, n_folds)
+                     for name, count in _selected_counts(result, names).items())
+
+
+def _selected_counts(result, names):
+    """{channel: number of CV folds whose lasso selector kept it} for one unit, as saved.
+
+    `result` {tuple} --- the unit's fit_glms_over_units entry (fit with max_predictors).
+    `names` {list} --- the design's channel names, indexed by its 'selected_columns'.
+    Ordered most often kept first, then in design order; channels never kept are left out.
+    """
     folds = result[3]['selected_columns']
     counts = np.bincount(np.concatenate(folds).astype(int), minlength=len(names))
     order = sorted(np.nonzero(counts)[0], key=lambda c: (-counts[c], c))
-    return ', '.join('{} ({}/{})'.format(names[c], counts[c], len(folds)) for c in order)
+    return {names[c]: int(counts[c]) for c in order}
 
 
 def _session_units(server, processed_server, session, units):
-    """`units` with the GOOD_UNITS keyword expanded to the session's meta_neural good_neurons.
+    """`units` with the 'good' / 'modulated' keywords expanded to the session's meta_neural
+    good_neurons / modulated_neurons.
 
-    meta_neural is read only when the keyword is present; other lists are returned unchanged.
+    meta_neural is read only when a keyword is present; other lists are returned unchanged.
     """
-    if not units or GOOD_UNITS not in units:
+    if not has_unit_keyword(units):
         return units
-    return expand_good_units(
+    return expand_unit_keywords(
         units, load_session_meta_neural(server, processed_server, session), session)
 
 
@@ -785,8 +958,8 @@ def optimal_lag(server, processed_server, sessions, predictors=ALL_PREDICTORS, l
     it is recorded / appended to the file names so the lag matches the group encoding_models fits.
 
     `units` restricts the lag search, and so the session mode, to those unit ids (the keyword
-    'good' stands for each session's meta_neural.json 'good_neurons', and 'all' for every unit,
-    the same as None); the subset is recorded
+    'good' / 'modulated' stand for each session's meta_neural.json 'good_neurons' /
+    'modulated_neurons', and 'all' for every unit, the same as None); the subset is recorded
     in the saved lag file ('unit_selection'), and the encoding file is still fit on every unit
     at that mode lag.  Existing outputs are skipped unless overwrite, as above.
     """
@@ -1018,24 +1191,18 @@ def plot_encoding_traces(processed_server, session, predictor, X, Y, unit_ids, n
     return fig
 
 
-def plot_encoding_pr2_swarm(processed_server, session, pr2_by_predictor,
-                            use_threshold_crossings=False, save=True):
-    """Swarm of the per-unit cross-validated pR2 of every predictor fit in a session.
+def _draw_pr2_swarm(ax, pr2_by_predictor):
+    """Swarm on `ax` of the per-unit pR2 of every predictor, with each predictor's median.
 
-    `pr2_by_predictor` maps each predictor (x position, in insertion order) to its fitted
-    units' pR2; non-finite values are dropped and each predictor's median is marked.  Saved
-    as <session>/prehension_plots/encoding_pr2_swarm[_tx].png.  Returns the figure.
+    `pr2_by_predictor` {dict} --- predictor (x position, in insertion order) -> its fitted
+    units' pR2; non-finite values are dropped.
     """
-    import matplotlib.pyplot as plt
     import seaborn as sns
-    from ..tools import plotting
 
     shown = list(pr2_by_predictor)
     vals = {p: [float(v) for v in pr2_by_predictor[p] if np.isfinite(v)] for p in shown}
     cat = [p for p in shown for _ in vals[p]]
     val = [v for p in shown for v in vals[p]]
-
-    fig, ax = plt.subplots(figsize=(max(6, 1.8 * len(shown)), 5))
     if val:
         sns.swarmplot(x=cat, y=val, order=shown, ax=ax, color='k', size=4, alpha=0.7)
     for i, p in enumerate(shown):
@@ -1048,16 +1215,110 @@ def plot_encoding_pr2_swarm(processed_server, session, pr2_by_predictor,
     ax.set_xticks(np.arange(len(shown)))
     ax.set_xticklabels(['{}\nn={}'.format(p, len(vals[p])) for p in shown], fontsize=8)
     ax.set_xlim(-0.6, len(shown) - 0.4)
+
+
+def plot_encoding_pr2_swarm(processed_server, pr2_by_session, use_threshold_crossings=False,
+                            save=True, name=None):
+    """Swarm of the per-unit cross-validated pR2 of every predictor fit, per session.
+
+    `processed_server` {str} --- the processed data root (for the save folder).
+    `pr2_by_session` {dict} --- session -> {predictor: its fitted units' pR2}, in order.
+    `use_threshold_crossings` {bool} --- the neural source, for the '_tx' file suffix.
+    `save` {bool} --- whether to save the figure.
+    `name` {str} --- file-name stub of a several-session figure (see _figure_target).
+    Each panel is drawn by _draw_pr2_swarm.  One session -> a single panel, saved as
+    <session>/prehension_plots/encoding_pr2_swarm[_tx].png; several -> one column per
+    session sharing the pR2 axis, saved as pooled_figures/encoding/
+    <name>_encoding_pr2_swarm[_tx].png.  Returns the figure.
+    """
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    from ..tools import plotting
+
+    sessions = list(pr2_by_session)
+    widths = [1.8 * len(pr2_by_session[s]) for s in sessions]
+    if len(sessions) == 1:
+        fig, ax = plt.subplots(figsize=(max(6, widths[0]), 5))
+        axs = [ax]
+    else:
+        fig, axs = plt.subplots(ncols=len(sessions), sharey=True, squeeze=False,
+                                figsize=(sum(max(4, w) for w in widths), 5),
+                                gridspec_kw={'width_ratios': [max(1, w) for w in widths]})
+        axs = axs[0]
+    for ax, session in zip(axs, sessions):
+        _draw_pr2_swarm(ax, pr2_by_session[session])
+    axs[0].set_ylabel('Cross-validated pseudo-R$^2$')
+    if len(sessions) == 1:
+        axs[0].set_title('{} encoding: per-unit pR$^2$ across predictors'.format(sessions[0]))
+    else:
+        for ax, session in zip(axs, sessions):
+            ax.set_title(session, fontsize=9)
+        fig.suptitle('{} sessions encoding: per-unit pR$^2$ across predictors'.format(
+            len(sessions)))
+    sns.despine(fig=fig)
+    fig.tight_layout(rect=(0, 0, 1, 1) if len(sessions) == 1 else (0, 0, 1, 0.94))
+
+    if save:
+        save_dir, prefix = _figure_target(processed_server, sessions, name)
+        plotting.savefig(save_dir, '{}encoding_pr2_swarm{}'.format(
+            prefix, _suffix(use_threshold_crossings)), fig=fig)
+        rs('Saved encoding pR2 swarm for {} session(s) -> {}.'.format(len(sessions), save_dir))
+    return fig
+
+
+def plot_encoding_pr2_pooled(processed_server, pr2_by_session, use_threshold_crossings=False,
+                             save=True, name=None):
+    """Swarm of the per-unit cross-validated pR2 of every predictor, pooled over sessions.
+
+    `processed_server` {str} --- the processed data root (for the save folder).
+    `pr2_by_session` {dict} --- session -> {predictor: its fitted units' pR2}, in order.
+    `use_threshold_crossings` {bool} --- the neural source, for the '_tx' file suffix.
+    `save` {bool} --- whether to save the figure.
+    `name` {str} --- file-name stub of the pooled figure (see _figure_target).
+    One swarm per predictor (in order of first appearance) of every session's units, coloured
+    by session, with the median of the pooled units marked.  Non-finite values are dropped.
+    Saved as pooled_figures/encoding/<name>_encoding_pr2_swarm_pooled[_tx].png.  Returns the
+    figure.
+    """
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    from ..tools import plotting
+
+    sessions = list(pr2_by_session)
+    shown = list(dict.fromkeys(p for s in sessions for p in pr2_by_session[s]))
+    rows = [(p, s, float(v)) for p in shown for s in sessions
+            for v in pr2_by_session[s].get(p, ()) if np.isfinite(v)]
+    pooled = {p: [v for q, _, v in rows if q == p] for p in shown}
+
+    fig, ax = plt.subplots(figsize=(max(6, 1.8 * len(shown)) + 2, 5))
+    if rows:
+        sns.swarmplot(x=[r[0] for r in rows], y=[r[2] for r in rows],
+                      hue=[r[1] for r in rows], hue_order=sessions, order=shown, ax=ax,
+                      palette=sns.color_palette('tab10', len(sessions)), size=3, alpha=0.8)
+        ax.legend(title='session', fontsize=7, title_fontsize=8, loc='upper left',
+                  bbox_to_anchor=(1.01, 1.0))
+    for i, p in enumerate(shown):
+        if pooled[p]:
+            med = float(np.median(pooled[p]))
+            ax.plot([i - 0.4, i + 0.4], [med] * 2, color='k', lw=2.0)
+            ax.annotate('med {:.3f}'.format(med), (i, med), textcoords='offset points',
+                        xytext=(6, 2), fontsize=7, color='k')
+    ax.axhline(0.0, color='0.6', lw=0.8, ls=':')
+    ax.set_xticks(np.arange(len(shown)))
+    ax.set_xticklabels(['{}\nn={}'.format(p, len(pooled[p])) for p in shown], fontsize=8)
+    ax.set_xlim(-0.6, len(shown) - 0.4)
     ax.set_ylabel('Cross-validated pseudo-R$^2$')
-    ax.set_title('{} encoding: per-unit pR$^2$ across predictors'.format(session))
+    ax.set_title('{} sessions pooled encoding: per-unit pR$^2$ across predictors'.format(
+        len(sessions)))
     sns.despine(fig=fig)
     fig.tight_layout()
 
     if save:
-        save_dir = os.path.join(processed_server, session, 'prehension_plots')
-        plotting.savefig(save_dir, 'encoding_pr2_swarm{}'.format(
-            _suffix(use_threshold_crossings)), fig=fig)
-        rs('Saved encoding pR2 swarm for {} predictor(s).'.format(len(shown)))
+        save_dir, prefix = _figure_target(processed_server, sessions, name)
+        plotting.savefig(save_dir, '{}encoding_pr2_swarm_pooled{}'.format(
+            prefix, _suffix(use_threshold_crossings)), fig=fig)
+        rs('Saved pooled encoding pR2 swarm of {} session(s) -> {}.'.format(
+            len(sessions), save_dir))
     return fig
 
 

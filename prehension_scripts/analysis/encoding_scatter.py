@@ -68,8 +68,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--joint_group", "--joints", dest="joint_group", choices=sorted(JOINT_GROUPS),
         default=DEFAULT_JOINT_GROUP, metavar="GROUP",
-        help="Which joint-group encoding files to scatter: 'hand', 'proximal' or 'all'. Must "
-             "match the group encoding.py fit. Default: {}.".format(DEFAULT_JOINT_GROUP))
+        help="Which joint-group encoding files to scatter: 'hand', 'proximal', 'digits' "
+             "or 'all'. Must match the group encoding.py fit. Default: {}.".format(DEFAULT_JOINT_GROUP))
     parser.add_argument(
         "--threshold_crossings", action="store_true",
         help="Scatter the threshold-crossing encoding files instead of the sorted-unit ones.")

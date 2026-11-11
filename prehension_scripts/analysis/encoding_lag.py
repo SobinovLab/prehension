@@ -101,17 +101,17 @@ if __name__ == "__main__":
         "--joint_group", "--joints", dest="joint_group", choices=sorted(JOINT_GROUPS),
         default=DEFAULT_JOINT_GROUP, metavar="GROUP",
         help="Restrict the per-DOF predictors (positions, velocities, torques) to a joint group: "
-             "'hand' (distal DOFs), 'proximal' (shoulder + elbow) or 'all' (every independent "
-             "right-arm DOF). Must match the group encoding.py will fit. Default: {}.".format(
+             "'hand' (distal DOFs), 'proximal' (shoulder + elbow), 'digits' (thumb + fingers, "
+             "no wrist) or 'all' (every independent right-arm DOF). Must match the group encoding.py will fit. Default: {}.".format(
                  DEFAULT_JOINT_GROUP))
     parser.add_argument(
         "--units", nargs="+", default=None, metavar="UNIT_ID",
         help="Search the lag over only these unit ids, so the saved session mode lag comes from "
              "them (recorded in the lag JSON as 'unit_selection'); the encoding file is still "
-             "fit on all units at that lag. The keyword 'good' stands for the session's "
-             "meta_neural.json 'good_neurons' (e.g. --units good), and 'all' for every unit "
-             "(the same as the default). Use --overwrite to replace existing files. Default: "
-             "all units.")
+             "fit on all units at that lag. The keywords 'good' and 'modulated' stand for the "
+             "session's meta_neural.json 'good_neurons' / 'modulated_neurons' (e.g. --units "
+             "good), and 'all' for every unit (the same as the default). Use --overwrite to "
+             "replace existing files. Default: all units.")
     parser.add_argument(
         "--threshold_crossings", action="store_true",
         help="Use the threshold-crossing channels instead of the sorted units.")

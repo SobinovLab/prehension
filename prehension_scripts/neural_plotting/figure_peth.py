@@ -44,9 +44,9 @@ if __name__ == "__main__":
     cmd_args.add_default_arguments(parser, ("session", "drift_correct"))
     parser.add_argument(
         "--units", type=str, default=None, nargs="*", metavar="UNIT_ID",
-        help="Unit ids to plot. If empty, plot all units. The keyword 'good' stands for the "
-             "unit ids listed in meta_neural.json 'good_neurons' (e.g. --units good), and "
-             "'all' for every unit.")
+        help="Unit ids to plot. If empty, plot all units. The keywords 'good' and 'modulated' "
+             "stand for the unit ids listed in meta_neural.json 'good_neurons' / "
+             "'modulated_neurons' (e.g. --units good), and 'all' for every unit.")
     parser.add_argument(
         "--align", type=str, default="first_grasp_start",
         help="Trial timepoint to align to: a timepoints.csv column (e.g. "

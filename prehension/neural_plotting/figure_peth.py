@@ -38,7 +38,7 @@ import scipy.ndimage
 from ..tools import plotting
 from ..tools.cmd_args import resolve_meta_arg
 from ..tools.logs import rs
-from .common.pooling import load_session_trials, GOOD_UNITS
+from .common.pooling import load_session_trials, has_unit_keyword, UNIT_KEYWORDS
 from ..neural_processing.common.spikes import (
     ALIGN_TIMEPOINT, GROUP_COLUMN, BEFORE, AFTER, BIN_WIDTH, FILTER_SIGMA,
     fit_session_drift, drift_offset)
@@ -286,8 +286,9 @@ def plot_perievent_histograms(server, processed_server, session, probe_type,
             interface; the per-session NWB is read via load_session_trials regardless, so
             for 'utah' (or None) the read falls back to meta_neural.json.
         neuron_ids {list} --- Unit ids to plot; None/empty -> all units.  The keyword
-            'good' (GOOD_UNITS) stands for the unit ids listed in meta_neural.json
-            'good_neurons', and 'all' (ALL_UNITS) for every unit.
+            'good' / 'modulated' (UNIT_KEYWORDS) stand for the unit ids listed in
+            meta_neural.json 'good_neurons' / 'modulated_neurons', and 'all' (ALL_UNITS) for
+            every unit.
         min_rate {float} --- Optional average-activity threshold (Hz): drop units
             whose mean firing rate over the aligned window is at or below this.
             None (default) -> meta_neural.json 'min_rate' if present, else no filter.
@@ -351,9 +352,10 @@ def plot_perievent_histograms(server, processed_server, session, probe_type,
     msession, mobject = session_data['trials'], session_data['mobject']
     neuron_selection, neuron_labels = (session_data['neuron_selection'],
                                        session_data['neuron_labels'])
-    if neuron_ids and GOOD_UNITS in neuron_ids:
-        rs('Plotting {} unit(s) incl. meta_neural.json good_neurons.'.format(
-            len(neuron_selection)))
+    if has_unit_keyword(neuron_ids):
+        rs('Plotting {} unit(s) incl. the meta_neural.json {} list(s).'.format(
+            len(neuron_selection),
+            ', '.join(v for k, v in UNIT_KEYWORDS.items() if k in neuron_ids)))
     rs('Total {} successful trials with {} units.'.format(
         len(msession), len(session_data['unit_ids'])))
 

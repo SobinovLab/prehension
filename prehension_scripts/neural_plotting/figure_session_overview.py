@@ -53,8 +53,8 @@ if __name__ == "__main__":
         "--joint_group", "--joints", dest="joint_group", choices=sorted(JOINT_GROUPS),
         default=DEFAULT_JOINT_GROUP, metavar="GROUP",
         help="Right-arm DOF group for the joint-angle panel (selected as in the encoding "
-             "models): 'hand' (distal DOFs), 'proximal' (shoulder + elbow), or 'all' (every "
-             "independent right-arm DOF). Default: {}.".format(DEFAULT_JOINT_GROUP))
+             "models): 'hand' (distal DOFs), 'proximal' (shoulder + elbow), 'digits' (thumb + "
+             "fingers, no wrist), or 'all' (every independent right-arm DOF). Default: {}.".format(DEFAULT_JOINT_GROUP))
     parser.add_argument(
         "--bin_width", type=float, default=BIN_WIDTH, metavar="SECONDS",
         help="Bin width (s) of the population firing-rate trace. Default: {}.".format(BIN_WIDTH))

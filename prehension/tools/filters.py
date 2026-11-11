@@ -31,10 +31,14 @@ from . import constants
 # (analysis.encoding): each group is an explicit tuple of DOF names from tools.constants.
 #   'hand'     -- the distal DOFs (wrist + thumb + fingers; constants.DISTAL_DOFS)
 #   'proximal' -- the shoulder + elbow DOFs (constants.PROXIMAL_DOFS)
+#   'digits'   -- the digit DOFs only (thumb + fingers, no wrist; constants.DIGIT_DOFS)
 #   'all'      -- every independent right-arm DOF (constants.ALL_DOFS)
+# This is the single definition: analysis.encoding re-exports it, and every CLI derives its
+# --joint_group choices from it, so a new group only needs adding here.
 JOINT_GROUPS = {
     'hand': constants.DISTAL_DOFS,
     'proximal': constants.PROXIMAL_DOFS,
+    'digits': constants.DIGIT_DOFS,
     'all': constants.ALL_DOFS,
 }
 DEFAULT_JOINT_GROUP = 'hand'
@@ -47,7 +51,7 @@ def filter_ra_dofs(names, values, joint_group='all'):
     independent right-arm joint coordinates -- dropping the model's thorax and object
     (ps_) columns and the dependent (coupled) '_d' coordinates.  `joint_group` further
     restricts those to a group from JOINT_GROUPS ('hand' -> the distal DOFs, 'proximal'
-    -> shoulder + elbow, 'all' -> every independent ra_ DOF).  This is the same selection
+    -> shoulder + elbow, 'digits' -> thumb + fingers, 'all' -> every independent ra_ DOF).  This is the same selection
     the encoding / decoding models apply to the per-DOF signals
     (analysis.encoding._filter_ra_dofs), factored out here so figures can select joint
     angles the same way.

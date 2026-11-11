@@ -412,7 +412,8 @@ def plot_session_overview(server, processed_server, session, trials=None,
         session {str} --- Session directory name.
         trials {list} --- Trial numbers to plot; None/empty -> every trial.
         joint_group {str} --- Right-arm DOF group for the joint-angle panel: 'hand'
-            (distal), 'proximal' (shoulder + elbow) or 'all' (tools.filters.JOINT_GROUPS).
+            (distal), 'proximal' (shoulder + elbow), 'digits' (thumb + fingers) or 'all'
+            (tools.filters.JOINT_GROUPS).
         bin_width {float} --- Bin width (s) of the population firing-rate trace.
         filter_sigma {float} --- SD (s) of the Gaussian smoothing of the rate trace.
         min_rate {float} --- Optional activity threshold (Hz): drop units whose mean firing

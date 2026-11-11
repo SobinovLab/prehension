@@ -24,20 +24,45 @@ import re
 import argparse
 
 
+# At most this many session tokens are spelled out in a pooled figure's name stub; the rest
+# are counted ('<s1>_<s2>_and_<n>_more'), keeping the paths under the Windows length limit.
+MAX_STUB_SESSIONS = 2
+
+
+class SessionList(list):
+    '''A resolved --sessions list that remembers the command-line tokens it came from.
+
+    _ResolveSessionsAction expands the selectors (sel:/region:/burr_hole:) at parse time, so
+    the parsed list holds session names only; ``tokens`` keeps what was typed, so
+    sessions_name_stub can name pooled figures after e.g. 'sel:good' rather than after every
+    session it expanded to.
+    '''
+    def __init__(self, sessions, tokens):
+        super().__init__(sessions)
+        self.tokens = list(tokens)
+
+
 def sessions_name_stub(sessions, sessions2=None):
     '''Filesystem-safe filename stub from the raw --sessions (+ --sessions2) tokens.
 
-    Joins the tokens supplied on the command line with '_' and replaces any
-    filename-unsafe characters (path separators, the ':' of region:/burr_hole:
-    selectors, whitespace) with '-'.  An empty token list -> 'all_sessions'.  When
-    ``sessions2`` is a non-empty list, its stub is appended as '<stub>__vs__<stub2>'
-    so a figure comparing two session sets is named after both.  Used to name pooled
-    figures after the session strings that produced them.
+    Uses the tokens supplied on the command line when ``sessions`` is a SessionList (the
+    parsed --sessions), so a selector names the figure ('sel:good' -> 'sel_good'), else the
+    session names themselves.  Only the first MAX_STUB_SESSIONS tokens are spelled out, the
+    rest counted ('<s1>_<s2>_and_<n>_more'), so long session lists do not overflow the
+    path length limit.  The tokens are joined with '_'; the ':' of selectors becomes '_' and
+    any other filename-unsafe character (path separators, whitespace) '-'.  An empty token
+    list -> 'all_sessions'.  When ``sessions2`` is a non-empty list, its stub is appended as
+    '<stub>__vs__<stub2>' so a figure comparing two session sets is named after both.  Used
+    to name pooled figures after the session strings that produced them.
     '''
     def _stub(tokens):
+        tokens = [str(t) for t in getattr(tokens, 'tokens', tokens)]
         if not tokens:
             return 'all_sessions'
-        joined = '_'.join(str(t) for t in tokens)
+        if len(tokens) > MAX_STUB_SESSIONS:
+            tokens = tokens[:MAX_STUB_SESSIONS] + [
+                'and_{}_more'.format(len(tokens) - MAX_STUB_SESSIONS)]
+        joined = '_'.join(tokens).replace(':', '_')
         return re.sub(r'[^A-Za-z0-9._-]+', '-', joined).strip('-_') or 'all_sessions'
 
     stub = _stub(sessions)
@@ -70,6 +95,7 @@ class _ResolveSessionsAction(argparse.Action):
     erroring.  A bad selector (e.g. an unknown sel:name) is reported cleanly via
     parser.error.  processed_server is taken from the preset, not a --processed_server
     override, which only matters for the rare region:/burr_hole: + override combination.
+    The result is a SessionList that also keeps the typed tokens (for sessions_name_stub).
     '''
     def __call__(self, parser, namespace, values, option_string=None):
         from .. import preset
@@ -78,7 +104,7 @@ class _ResolveSessionsAction(argparse.Action):
                                         session_selections=preset.session_selections())
         except ValueError as e:
             parser.error(str(e))
-        setattr(namespace, self.dest, resolved)
+        setattr(namespace, self.dest, SessionList(resolved, values))
 
 
 def add_default_arguments(parser, arguments):

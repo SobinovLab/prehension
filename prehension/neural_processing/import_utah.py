@@ -27,7 +27,9 @@ coordinates are preserved, per-unit ``rel_x`` / ``rel_y`` on the array grid) and
 ``ttl_pulses`` TimeIntervals copied from the source trials.  A best-effort electrodes
 table (one row per channel with the in-plane Utah coordinates x=col*400um, y=row*400um)
 records the channel geometry.  The h5py-based reader (import_kilosorted.read_kilosorted)
-tolerates the source column-name variants and missing geometry.
+tolerates the source column-name variants and missing geometry; a source without the
+Utah row/col (older raw_threshold_crossings.nwb, chan_id/chan_label only) takes it from
+the session's unsorted.nwb, matched by channel label.
 
 Copyright (C) 2026 Anton Sobinov
 https://github.com/SobinovLab/prehension
@@ -53,8 +55,8 @@ import numpy as np
 from ..tools.logs import rs, ws, setup_logging
 from .common.probe import UTAH_PITCH_UM
 from .import_kilosorted import (
-    PROCESSED_NWB_SUBDIR, read_kilosorted, neural_nwb_path,
-    threshold_crossings_nwb_path)
+    PROCESSED_NWB_SUBDIR, ELECTRODES_GROUP, read_kilosorted, neural_nwb_path,
+    threshold_crossings_nwb_path, _h5_col_any, _as_str)
 
 
 # Utah 10x10 electrode array: UTAH_PITCH_UM contact pitch (from common.probe; the source
@@ -66,6 +68,9 @@ UTAH_DEVICE_DESC = '10x10 Utah Electrode Array, 400 um spacing'
 # crossings: the explicit crossings file, then the unsorted (unit 255 dropped) file.
 SORTED_SOURCES = ('manually_sorted.nwb', 'plexonsorted.nwb', 'kilosorted.nwb')
 TX_SOURCES = ('raw_threshold_crossings.nwb', 'unsorted.nwb')
+# Per-channel Utah geometry fallback: older raw_threshold_crossings.nwb exports carry only
+# chan_id/chan_label, while the session's unsorted.nwb has channel_row/col for every channel.
+GEOMETRY_SOURCES = ('unsorted.nwb',)
 
 # The Utah-array presets, by canonical name and every alias, so reexport_kilosorted_nwb
 # can pick this re-export path from the preset name regardless of which alias was passed.
@@ -116,6 +121,51 @@ def _utah_xy(u):
     return np.nan, np.nan
 
 
+def read_utah_geometry(path):
+    """{channel_label -> (channel_row, channel_col)} from a source NWB's electrodes table.
+
+    Read with h5py (no spike data), tolerant of the column-name variants; {} when the
+    file has no labels or no row/col geometry.
+    """
+    import h5py
+
+    with h5py.File(str(path), 'r') as f:
+        el = f[ELECTRODES_GROUP] if ELECTRODES_GROUP in f else None
+        if el is None or 'id' not in el:
+            return {}
+        n = el['id'].shape[0]
+        labels = _h5_col_any(el, ('channel_label', 'chan_label'), n)
+        rows = _h5_col_any(el, ('channel_row', 'chan_row'), n)
+        cols = _h5_col_any(el, ('channel_col', 'chan_col'), n)
+    if labels is None or rows is None or cols is None:
+        return {}
+    return {_as_str(l): (float(r), float(c)) for l, r, c in zip(labels, rows, cols)}
+
+
+def fill_utah_geometry(units, geometry_path):
+    """Fill units' missing channel_row/col in place from another source, by channel label.
+
+    Used when the export source lacks the Utah geometry (an older
+    raw_threshold_crossings.nwb); the channel layout is per session, so the same
+    channel label has the same row/col in every source of that session.  Returns the
+    number of units filled.
+    """
+    geometry = read_utah_geometry(geometry_path)
+    n_filled = 0
+    for u in units:
+        if np.isfinite(u['channel_row']) and np.isfinite(u['channel_col']):
+            continue
+        rc = geometry.get(u['channel_label'])
+        if rc is not None:
+            u['channel_row'], u['channel_col'] = rc
+            n_filled += 1
+    n_missing = sum(not np.isfinite(_utah_xy(u)[0]) for u in units)
+    rs('Filled Utah geometry for {} unit(s) from {}{}.'.format(
+        n_filled, geometry_path,
+        '' if not n_missing else '; {} still without coordinates'.format(n_missing)))
+    return n_filled
+
+
 def _unit_id_for(u, one_per_channel):
     """A unique unit id for one source row, tolerant of the source kind.
 
@@ -159,6 +209,11 @@ def _add_utah_electrodes(nwbfile, eg, units):
     table (units still carry their own rel_x/rel_y), matching export_nwb.add_electrodes.
     Returns the number of electrodes written.
     """
+    # No unit with geometry -> no table: columns without rows have no dtype and abort the
+    # NWB write ("Cannot infer dtype of empty list"), leaving an empty output file.
+    if not any(np.isfinite(_utah_xy(u)[0]) and np.isfinite(u['channel_id']) for u in units):
+        ws('No Utah channel geometry in the units; skipping electrodes table.')
+        return 0
     try:
         nwbfile.add_electrode_column(name='channel_id', description='Blackrock channel number')
         nwbfile.add_electrode_column(name='channel_label', description="channel label (e.g. 'elec78')")
@@ -262,14 +317,22 @@ def write_utah_nwb(units, trials, meta, out_path, threshold_crossings=False):
     return out_path
 
 
-def export_utah_nwb(source_path, out_path, threshold_crossings=False, overwrite=True):
-    """Write one Utah neural NWB (sorted or threshold crossings) from a source file."""
+def export_utah_nwb(source_path, out_path, threshold_crossings=False, overwrite=True,
+                    geometry_path=None):
+    """Write one Utah neural NWB (sorted or threshold crossings) from a source file.
+
+    geometry_path {str | None} --- another source of the session (unsorted.nwb) to take
+        channel_row/col from, by channel label, for units the source has without them.
+    """
     if not os.path.exists(source_path):
         raise FileNotFoundError('source not found: {}'.format(source_path))
     if os.path.exists(out_path) and not overwrite:
         rs('{} already exists; skipping (overwrite=False).'.format(out_path))
         return out_path
     data = read_kilosorted(source_path)
+    if geometry_path and geometry_path != source_path and any(
+            not np.isfinite(_utah_xy(u)[0]) for u in data['units']):
+        fill_utah_geometry(data['units'], geometry_path)
     return write_utah_nwb(data['units'], data['trials'], data, out_path,
                           threshold_crossings=threshold_crossings)
 
@@ -281,7 +344,9 @@ def reexport_utah(server, processed_server, sessions, temp,
     For each session, writes processed_server/<session>/neural_processed/neural.nwb from
     the best sorted source and, when include_threshold_crossings, .../neural_threshold_
     crossings.nwb from the threshold-crossing source (see SORTED_SOURCES / TX_SOURCES;
-    sources are searched on the raw server first, then the processed mirror).  A session
+    sources are searched on the raw server first, then the processed mirror).  Units whose
+    source lacks the Utah row/col take it from the session's unsorted.nwb (GEOMETRY_SOURCES)
+    by channel label.  A session
     with only a threshold-crossing source still gets that file (with a warning that no
     sorted source was found); one whose product already exists is skipped unless
     overwrite.  A failure in one session is reported and the rest still run.
@@ -309,6 +374,7 @@ def reexport_utah(server, processed_server, sessions, temp,
     for session in found:
         try:
             wrote_any = False
+            geometry_src = find_utah_source(server, processed_server, session, GEOMETRY_SOURCES)
 
             sorted_src = find_utah_source(server, processed_server, session, SORTED_SOURCES)
             out_sorted = neural_nwb_path(processed_server, session)
@@ -319,7 +385,7 @@ def reexport_utah(server, processed_server, sessions, temp,
             else:
                 rs('Session {} sorted -> {}'.format(session, out_sorted))
                 export_utah_nwb(sorted_src, out_sorted, threshold_crossings=False,
-                                overwrite=True)
+                                overwrite=True, geometry_path=geometry_src)
                 wrote_any = True
 
             if include_threshold_crossings:
@@ -331,7 +397,8 @@ def reexport_utah(server, processed_server, sessions, temp,
                     rs('  {}: threshold crossings already exist; skipping.'.format(session))
                 else:
                     rs('Session {} threshold crossings -> {}'.format(session, out_tx))
-                    export_utah_nwb(tx_src, out_tx, threshold_crossings=True, overwrite=True)
+                    export_utah_nwb(tx_src, out_tx, threshold_crossings=True, overwrite=True,
+                                    geometry_path=geometry_src)
                     wrote_any = True
 
             if not wrote_any:

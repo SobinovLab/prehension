@@ -114,7 +114,8 @@ if __name__ == "__main__":
         "--joint_group", "--joints", dest="joint_group", choices=sorted(JOINT_GROUPS),
         default=DEFAULT_JOINT_GROUP, metavar="GROUP",
         help="Restrict the joint-angle / torque blocks to a joint group: 'hand' (distal DOFs), "
-             "'proximal' (shoulder + elbow) or 'all' (every independent right-arm DOF). Applied "
+             "'proximal' (shoulder + elbow), 'digits' (thumb + fingers, no wrist) or 'all' "
+             "(every independent right-arm DOF). Applied "
              "identically to positions, velocities and torques; forces are unaffected. Non-'all' "
              "groups are appended to the output file / figure names. Default: {}.".format(
                  DEFAULT_JOINT_GROUP))
