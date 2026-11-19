@@ -17,9 +17,11 @@ structure with three complementary methods through a single entry point:
   * "cca"  canonical correlation analysis: canonical correlations, the number of significant
            components, weights and loadings, and a cross-validated (held-out) version, with
            ridge regularization for the N >> M / N ~ T regime;
-  * "dsa"  Dynamical Similarity Analysis (Ostrow et al. 2023): delay embedding -> HAVOK/DMD
-           operator per system -> Procrustes-over-vector-fields distance, wrapping the ``DSA``
-           package when importable and falling back to an explicit implementation.
+  * "dsa"  Dynamical Similarity Analysis (Ostrow et al. 2023, 2026): per-trial delay embedding
+           -> HAVOK DMD operator per system (fit within trials) -> 2-Wasserstein distance
+           between the operators' eigenvalues (default) or Procrustes over vector fields, as in
+           the ``DSA`` package, with AIC tuning of the embedding / rank and a trial-dynamics
+           figure (data vs operator rollout, average or individual trials).
 
 Every method returns the same schema -- a scalar headline 'similarity', a 'diagnostics' dict,
 the fitted 'fit' objects, and a 'null' field (a surrogate null distribution with an effect
@@ -57,9 +59,11 @@ Shared preprocessing (matters a lot):
   * Bin width: the session kinematic/video period 1/fps (as in encoding/decoding).  Wider bins
     -> fewer, less autocorrelated samples; narrower -> more samples but heavier smoothing
     dependence.  This is the single biggest lever on every method's numbers.
-  * n_pcs (reduce X to its top PCs before CCA/DSA): STRONGLY recommended when N approaches T.
-    20-40 neural PCs usually retain the population structure while removing the directions that
-    let CCA/DSA overfit.  For RRR it matters less (the rank constraint already regularizes).
+  * n_pcs (reduce X to its top PCs before RRR/CCA): STRONGLY recommended for CCA when N
+    approaches T.  20-40 neural PCs usually retain the population structure while removing the
+    directions that let CCA overfit.  For RRR it matters less (the rank constraint already
+    regularizes).  DSA ignores it and n_pcs_y in the script (its own --dsa_n_pcs /
+    --dsa_n_pcs_y, off by default).
 
 RRR (reduced-rank regression):
   * Rank range: scan 1..min(N, M).  The selected rank is where held-out R2 plateaus; report
@@ -90,20 +94,30 @@ CCA (canonical correlation analysis):
     pre-reduction) for stable canonical correlations; below that, ridge + n_pcs are mandatory
     and only the leading component is trustworthy.
 
-DSA (dynamical similarity analysis):
-  * Delay-embedding dimension (n_delays) and lag (delay): the parameters DSA is MOST sensitive
-    to.  n_delays should cover roughly one characteristic timescale of the dynamics
-    (n_delays * delay * bin_width ~ the autocorrelation time, often ~10-50 bins for reach
-    dynamics); too small misses the dynamics, too large inflates the operator and needs more
-    data.  Sweep both and report the range -- do not trust a single (n_delays, delay).
-  * Operator rank: the HAVOK/DMD reduced rank.  Set it from the delay-embedded singular
-    spectrum (enough modes to capture ~90-95% variance, often 5-20).  Moderate sensitivity:
-    too low collapses distinct dynamics together, too high fits noise.
-  * Data per condition: DSA needs enough consecutive samples to fit the operator -- at least a
-    few hundred bins per system, more with larger n_delays/rank.  With short trials, pool
-    trials (the operator is fit on within-trial transitions).
+DSA (dynamical similarity analysis; Ostrow et al. 2026 and the DSA package):
+  * Delay-embedding dimension (n_delays) and rank: the parameters DSA is MOST sensitive to.
+    Pass several values of either (lists) and each space's pair is tuned on held-out trials at
+    the AIC minimum among the combinations whose mean ResDMD residual has not jumped (> 10x the
+    grid's smallest: noise modes in the operator) -- the paper's AIC + ResDMD selection; the
+    AIC / MASE / residual grids are saved in the diagnostics.  The paper used
+    10-16 delays with ranks 18-38 (neural, 10 PCs) / 8-28 (kinematics) at 10 ms bins; rank must
+    not exceed n_delays * channels.  Report the range, not a single (n_delays, rank).
+  * Metric: 'wasserstein' (default) compares the operators' eigenvalues -- timescales and
+    frequencies, invariant to any change of basis, cheap and deterministic; 'pavf' (Procrustes
+    over vector fields) also sees non-normal / transient structure.  The saved nonnormality_x/y
+    say whether that matters (near 0 -> the two agree).
+  * steps_ahead (prediction horizon): 1 compares the fastest dynamics; larger horizons weight
+    slower timescales (the paper's multi-timescale DSA).
+  * Preprocessing: by default DSA runs on every (normalized) unit and every (block-
+    standardized) behavioural channel, without PCA of either space -- the HAVOK SVD already
+    reduces each delay embedding to `rank` dimensions.  The paper soft-normalized units
+    (soft_norm ~ 5) and reduced them to ~10 PCs first; the script's --dsa_n_pcs does that, and
+    --dsa_n_pcs_y reduces Y (cheaper SVDs, but low-variance dynamics are dropped before the
+    fit).  The shared --n_pcs / --n_pcs_y apply to RRR/CCA only.
+  * Data per condition: the operator is fit on within-trial transitions only (each trial is
+    embedded on its own), so each trial needs more bins than (n_delays - 1) * delay + 1.
   * Note: unlike RRR/CCA, DSA compares DYNAMICS, so a time-shift of Y barely changes it, and
-    the operator is fit on the POOLED transitions -- so circular_shift and trial_shuffle leave
+    the operator pools the within-trial transitions -- so circular_shift and trial_shuffle leave
     it essentially unchanged (uninformative).  Use phase_randomize (independent phases) or
     time_shuffle as the DSA null.
 
@@ -132,6 +146,7 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 import os
+import warnings
 
 import numpy as np
 import scipy.ndimage
@@ -141,11 +156,13 @@ from ..tools import io, plotting
 from ..tools.logs import rs, ws
 from ..tools.stats import run_pca
 from ..tools import space_similarity as ss
-from ..neural_processing.common.spikes import FILTER_SIGMA, fit_session_drift, drift_offset
+from ..neural_processing.common.spikes import (
+    FILTER_SIGMA, ALIGN_TIMEPOINT, fit_session_drift, drift_offset)
+from ..neural_plotting.common.behaviour import get_timepoint
 from ..neural_plotting.common.pooling import load_session_trials
 from .encoding import (
     _load_predictor, _component_exists, _trial_period_windows, _suffix, _joint_group_suffix,
-    JOINT_GROUPS, DEFAULT_JOINT_GROUP, PERIOD_ALL, PERIOD_ACTIVE_MOVEMENT)
+    JOINT_GROUPS, DEFAULT_JOINT_GROUP, PERIOD_ALL, PERIOD_ACTIVE_MOVEMENT, MOVEMENT_ONSET_KEYS)
 
 SPACE_SIMILARITY_SUBDIR = 'space_similarity'
 
@@ -182,13 +199,23 @@ COMPARISON_ALIASES = {c['alias'].lower(): k for k, c in COMPARISONS.items()}
 # (same power spectrum, scrambled temporal structure).  Override with null=... in compare_spaces.
 DEFAULT_NULL = {'rrr': 'circular_shift', 'cca': 'circular_shift', 'dsa': 'phase_randomize'}
 
+# Trial-dynamics figure (_draw_dsa_dynamics): the PCs drawn per DSA space, how trials are shown
+# and lined up in time, and the events a trial can be aligned to (their seconds-since-TTL times
+# are saved per trial segment with every DSA result, so any of them can be chosen when plotting).
+DYNAMICS_N_PCS = 3
+DYNAMICS_N_NORM = 100                       # samples of normalized time (0..1) per trial
+DYNAMICS_TRIALS = ('average', 'individual')
+DYNAMICS_ALIGNMENTS = ('normalized', 'aligned')
+MOVEMENT_ONSET = 'movement_onset'           # the earliest limb-movement onset (MOVEMENT_ONSET_KEYS)
+DYNAMICS_EVENTS = (MOVEMENT_ONSET, 'first_grasp_start', 'release', 'hand_retreat_time')
+
 
 # ======================================================================================
 # Primary entry point
 # ======================================================================================
 def compare_spaces(X, Y, method='rrr', blocks=None, block_standardize=True, block_whiten=False,
-                   block_weights=None, standardize_x=True, n_pcs=None, n_pcs_y=None, null='auto',
-                   n_null=200, trials=None, seed=None, **kwargs):
+                   block_weights=None, standardize_x=True, n_pcs=None, n_pcs_y=None,
+                   soft_norm=None, null='auto', n_null=200, trials=None, seed=None, **kwargs):
     """Quantify the shared structure between neural activity X and behaviour Y.
 
     X is (T, N) neural activity (timepoints x channels); Y is (T, M) behavioural / biomechanical
@@ -202,7 +229,10 @@ def compare_spaces(X, Y, method='rrr', blocks=None, block_standardize=True, bloc
     whitens each block; block_weights scales blocks ('equal' -> 1/sqrt(channels), so a wide
     block does not swamp a narrow one).  standardize_x z-scores the neural columns; n_pcs first
     reduces X to its top n_pcs principal components (recommended for CCA/DSA when N approaches
-    T).  These transforms change every headline number -- e.g. whitening a block makes its
+    T).  soft_norm (a rate constant c, e.g. 5 Hz) divides each centred unit by (std + c) instead
+    of z-scoring it (and z-scores the PCs when n_pcs is set) -- the soft normalization of the
+    DSA motor-cortex analysis, which keeps low-rate units from being inflated to unit variance.
+    These transforms change every headline number -- e.g. whitening a block makes its
     contribution scale with channel count, not variance.
 
     n_pcs_y reduces the (block-standardized) behavioural space Y to its top n_pcs_y principal
@@ -217,14 +247,15 @@ def compare_spaces(X, Y, method='rrr', blocks=None, block_standardize=True, bloc
     by recomputing the headline on a transformed Y with X fixed -- 'auto' (the method default,
     see DEFAULT_NULL), a name from tools.space_similarity.SURROGATES, a list of names, or 'all'.
     `n_null` draws per surrogate; `trials` (per-trial row counts) enables the trial-aware
-    surrogates (trial_shuffle, per-trial circular_shift).  The effect size (z against the null)
-    is reported, not just a p-value.
+    surrogates (trial_shuffle, per-trial circular_shift) and makes DSA fit its operators within
+    trials.  The effect size (z against the null) is reported, not just a p-value.
 
     Method parameters are passed through **kwargs (see the module PARAMETER RECOMMENDATIONS):
       rrr: ranks, alpha (default 1.0), n_folds (5);
       cca: alpha_x, alpha_y (default 1.0 each), n_components, n_folds (5), n_perm (100);
-      dsa: n_delays (10), delay (1), rank (10), use_package ('auto'), use_pydmd ('auto'),
-           dsa_n_restarts (3).
+      dsa: n_delays (10), rank (10) -- each a value or a list (lists -> per-space AIC tuning) --,
+           delay (1), steps_ahead (1), lamb (1e-8), metric ('wasserstein' or 'pavf'),
+           dsa_n_restarts (3; pavf only).
 
     Returns a dict with a consistent schema across methods:
       'method', 'metric', 'higher_is_more_similar', 'similarity' (scalar headline),
@@ -238,7 +269,7 @@ def compare_spaces(X, Y, method='rrr', blocks=None, block_standardize=True, bloc
     X, Y = ss.validate_pair(X, Y)
 
     block_ranges = _resolve_blocks(Y.shape[1], blocks)
-    Xp = _preprocess_x(X, standardize_x, n_pcs)
+    Xp = _preprocess_x(X, standardize_x, n_pcs, soft_norm)
     Yp = _preprocess_y(Y, block_ranges, block_standardize, block_whiten, block_weights)
     if n_pcs_y and n_pcs_y < Yp.shape[1]:
         # reduce Y to a fixed number of components (equalizes the behavioural predictor count
@@ -254,7 +285,7 @@ def compare_spaces(X, Y, method='rrr', blocks=None, block_standardize=True, bloc
             Xp, Yp, block_ranges, seed=seed, **kwargs)
     else:
         similarity, metric, higher, diagnostics, fit, headline, extra = _compare_dsa(
-            Xp, Yp, seed=seed, **kwargs)
+            Xp, Yp, trials=trials, seed=seed, **kwargs)
 
     nulls = _run_nulls(headline, Xp, Yp, method, null, n_null, trials, higher, seed,
                        observed=similarity)
@@ -281,6 +312,7 @@ def compare_spaces(X, Y, method='rrr', blocks=None, block_standardize=True, bloc
         'params': {'block_ranges': block_ranges, 'block_standardize': block_standardize,
                    'block_whiten': block_whiten, 'block_weights': block_weights,
                    'standardize_x': standardize_x, 'n_pcs': n_pcs, 'n_pcs_y': n_pcs_y,
+                   'soft_norm': soft_norm,
                    'n_null': int(n_null), 'seed': seed, 'n_samples': int(Xp.shape[0]),
                    'n_neural': int(Xp.shape[1]), 'n_behaviour': int(Yp.shape[1]),
                    'method_kwargs': _jsonify(kwargs)},
@@ -300,16 +332,31 @@ def _resolve_blocks(n_cols, blocks):
     return ss.blocks_from_sizes(blocks)
 
 
-def _preprocess_x(X, standardize_x, n_pcs):
-    """Z-score the neural columns and optionally reduce to the top n_pcs principal components."""
+def _preprocess_x(X, standardize_x, n_pcs, soft_norm=None):
+    """Normalize the neural columns and optionally reduce to the top n_pcs principal components.
+
+    Default: z-score (run_pca z-scores internally).  With soft_norm = c, each centred unit is
+    divided by (std + c) and, when reducing, the PCs of that are z-scored (as in the DSA
+    motor-cortex preprocessing).
+    """
+    if soft_norm is not None:
+        Xs = X - X.mean(axis=0)
+        Xs = Xs / (Xs.std(axis=0) + float(soft_norm))
+        if n_pcs and n_pcs < X.shape[1]:
+            U, S, _ = np.linalg.svd(Xs, full_matrices=False)
+            return _zscore(U[:, :n_pcs] * S[:n_pcs])
+        return Xs
     if n_pcs and n_pcs < X.shape[1]:
         scores, _ = run_pca(X, n_pcs)          # run_pca z-scores internally
         return scores
-    if standardize_x:
-        mean, std = X.mean(axis=0), X.std(axis=0)
-        std[std == 0] = 1.0
-        return (X - mean) / std
-    return X
+    return _zscore(X) if standardize_x else X
+
+
+def _zscore(X):
+    """Z-score the columns of X (zero-variance columns left unscaled)."""
+    mean, std = X.mean(axis=0), X.std(axis=0)
+    std[std == 0] = 1.0
+    return (X - mean) / std
 
 
 def _preprocess_y(Y, block_ranges, standardize, whiten, weights):
@@ -406,40 +453,85 @@ def _compare_cca(X, Y, block_ranges, alpha_x=1.0, alpha_y=1.0, n_components=None
     return headline_val, 'canonical_correlation', True, diagnostics, fitted, headline, []
 
 
-def _compare_dsa(X, Y, n_delays=10, delay=1, rank=10, use_package='auto', use_pydmd='auto',
-                 dsa_n_restarts=3, seed=None):
-    """Dynamical Similarity Analysis: delay-embed -> HAVOK/DMD operator -> Procrustes distance."""
-    res = ss.dsa_distance(X, Y, n_delays=n_delays, delay=delay, rank=rank,
-                          use_package=use_package, use_pydmd=use_pydmd,
+def _compare_dsa(X, Y, n_delays=10, delay=1, rank=10, steps_ahead=1, lamb=1e-8,
+                 metric='wasserstein', dsa_n_restarts=3, trials=None, seed=None):
+    """Dynamical Similarity Analysis (Ostrow et al. 2026): within-trial HAVOK DMD -> distance.
+
+    Each space gets a delay-embedded DMD operator fit within trials (`trials` = per-trial row
+    counts, so no transition crosses a trial boundary), and the operators are compared by
+    `metric` ('wasserstein' between eigenvalues, the paper's default, or 'pavf').  n_delays /
+    rank are a value or a list: with more than one combination each space's (n_delays, rank)
+    is tuned on held-out trials at the AIC minimum without a ResDMD-residual jump
+    (tools.space_similarity.sweep_havok_dmd, the paper's selection) and the sweep grids are reported; otherwise both spaces share them.  The
+    diagnostics carry each operator's in-sample fit (AIC / MASE / ResDMD residual) and
+    non-normality, and the fit its eigenvalues plus the top-PC trajectories of each space and of
+    its operator's autonomous rollout (for _draw_dsa_dynamics).
+    """
+    n_delays, rank = _as_list(n_delays), _as_list(rank)
+    sweeps, chosen = {}, {}
+    for name, Z in (('x', X), ('y', Y)):
+        if len(n_delays) * len(rank) > 1:
+            sweeps[name] = ss.sweep_havok_dmd(Z, n_delays, rank, trials=trials, delay=delay,
+                                              steps_ahead=steps_ahead, lamb=lamb)
+            chosen[name] = sweeps[name]['selected']
+        else:
+            chosen[name] = (n_delays[0], rank[0])
+    res = ss.dsa_distance(X, Y, n_delays=(chosen['x'][0], chosen['y'][0]), delay=delay,
+                          rank=(chosen['x'][1], chosen['y'][1]), trials=trials,
+                          steps_ahead=steps_ahead, lamb=lamb, metric=metric,
                           n_restarts=dsa_n_restarts, seed=seed)
-    diagnostics = {
-        'distance': res['distance'], 'rank_used': res['rank_used'],
-        'n_delays': res['n_delays'], 'delay': res['delay'], 'backend': res['backend'],
-        'distance_note': 'DSA distance: LOWER = more similar dynamics (higher_is_more_similar '
-                         'is False). The operator is fit on pooled transitions, so circular_shift '
-                         'and trial_shuffle barely change it; use phase_randomize (independent) '
-                         'or time_shuffle as the null.'}
-    fit = {'A_x': res['A_x'], 'A_y': res['A_y']}
+    models = {'x': res['model_x'], 'y': res['model_y']}
 
-    # X is fixed across the null, so its operator A_x is fit once and only Y's is refit per
-    # surrogate (the neural delay-embed + DMD is by far the most expensive step -- recomputing
-    # it n_null times would dominate the runtime).  The explicit path allows this reuse; when
-    # the DSA package is the backend, fall back to the full recompute to keep the metric identical.
-    if res['backend'] == 'explicit':
-        A_x, rank_used = res['A_x'], res['rank_used']
+    diagnostics = {'distance': res['distance'], 'metric': metric, 'delay': delay,
+                   'steps_ahead': steps_ahead, 'lamb': lamb}
+    fit = {'trial_lengths': np.asarray(trials or [X.shape[0]])}
+    for name, Z in (('x', X), ('y', Y)):
+        m = models[name]
+        diagnostics.update({
+            'n_delays_' + name: m['n_delays'], 'rank_' + name: m['rank'],
+            'explained_variance_' + name: m['explained_variance'],
+            'dmd_fit_' + name: ss.dmd_fit_stats(m, Z, trials),
+            'nonnormality_' + name: ss.nonnormality(m['A'])})
+        if name in sweeps:
+            diagnostics['sweep_' + name] = sweeps[name]
+        fit.update({'A_' + name: m['A'], 'eig_' + name: np.linalg.eigvals(m['A'])})
+        fit.update(_dsa_trajectories(Z, m, trials, name))
+    diagnostics['distance_note'] = (
+        'DSA distance ({}): LOWER = more similar dynamics (higher_is_more_similar is False). '
+        'Operators are fit within trials, so circular_shift and trial_shuffle barely change '
+        'them; use phase_randomize (independent) or time_shuffle as the null. A large '
+        'nonnormality means transient structure only pavf sees.'.format(metric))
 
-        def headline(Xp, Yp):
-            Ey = ss.delay_embed(Yp, n_delays, delay)
-            A_y, _ = ss.dmd_operator(Ey, rank=rank_used, use_pydmd=use_pydmd)
-            return ss.procrustes_vector_field_distance(
-                A_x, A_y, n_restarts=dsa_n_restarts, seed=seed)[0]
-    else:
-        def headline(Xp, Yp):
-            return ss.dsa_distance(Xp, Yp, n_delays=n_delays, delay=delay, rank=rank,
-                                   use_package=use_package, use_pydmd=use_pydmd,
-                                   n_restarts=dsa_n_restarts, seed=seed)['distance']
+    # X is fixed across the null, so its operator is fit once and only Y's is refit (at Y's
+    # chosen n_delays / rank) per surrogate -- the neural embedding + SVD dominates the runtime
+    A_x, my = models['x']['A'], models['y']
 
-    return res['distance'], 'dsa_distance', False, diagnostics, fit, headline, []
+    def headline(Xp, Yp):
+        A_y = ss.havok_dmd(Yp, my['n_delays'], delay, my['rank'], trials, steps_ahead, lamb)['A']
+        return ss.operator_distance(A_x, A_y, metric, dsa_n_restarts, seed)
+
+    return res['distance'], 'dsa_' + metric, False, diagnostics, fit, headline, []
+
+
+def _as_list(value):
+    """A scalar parameter as a one-element list; lists / tuples as lists."""
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def _dsa_trajectories(Z, model, trials, name):
+    """Top-PC trajectories of one DSA space and of its operator's rollout (_draw_dsa_dynamics).
+
+    The data and havok_predict's autonomous rollout (each trial evolved by the operator from its
+    first delay window, the paper's generative check) are projected onto the data's leading
+    DYNAMICS_N_PCS principal axes, so the saved trajectories show the space DSA compared and how
+    much of it the linear dynamics reproduce.
+    """
+    mean = Z.mean(axis=0)
+    _, _, Vt = np.linalg.svd(Z - mean, full_matrices=False)
+    basis = Vt[:DYNAMICS_N_PCS].T
+    with np.errstate(over='ignore', invalid='ignore'):
+        rollout = (ss.havok_predict(model, Z, trials) - mean) @ basis
+    return {'traj_' + name: (Z - mean) @ basis, 'traj_pred_' + name: rollout}
 
 
 # --------------------------------------------------------------------------------------
@@ -521,9 +613,11 @@ def pool_alignment_trials(server, processed_server, session, signals, bin_width=
     signals' overlapping time range (seconds-since-TTL frame).  The signals are concatenated in
     order into one behavioural design, one block per signal.  `period` optionally crops each
     trial to a sub-period (_trial_period_windows; one segment per window).  Returns
-    (trials_X, trials_Y, unit_ids, block_names, block_sizes, bin_width, fps): per-trial lists of
-    (n_bins_i, n_units) and (n_bins_i, sum_channels); block_names is a list of (signal, channel
-    names) and block_sizes the per-signal channel counts (the block structure of Y).
+    (trials_X, trials_Y, unit_ids, block_names, block_sizes, bin_width, fps, segments): per-trial
+    lists of (n_bins_i, n_units) and (n_bins_i, sum_channels); block_names is a list of (signal,
+    channel names) and block_sizes the per-signal channel counts (the block structure of Y);
+    segments holds, per segment, its bin centres ('times', seconds since TTL) and the trial's
+    DYNAMICS_EVENTS times (NaN when missing), for aligning trials in _draw_dsa_dynamics.
     """
     # the session's successful trials with their spikes (seconds since TTL), positionally
     # paired to the TTL pulses; per-trial timepoints are only needed to crop to a sub-period
@@ -546,7 +640,7 @@ def pool_alignment_trials(server, processed_server, session, signals, bin_width=
     freq = 1.0 / bin_width
     sigma_bins = filter_sigma / bin_width
 
-    trials_X, trials_Y, block_names, block_sizes = [], [], None, None
+    trials_X, trials_Y, segments, block_names, block_sizes = [], [], [], None, None
     for trial in sdata['trials']:
         if not all(_signal_exists(trial, s) for s in signals):
             continue
@@ -590,15 +684,36 @@ def pool_alignment_trials(server, processed_server, session, signals, bin_width=
             continue
 
         # crop to the requested sub-period (whole trial for PERIOD_ALL), one segment per window
+        events = {e: _trial_event_time(trial, e) for e in DYNAMICS_EVENTS}
         for t0, t1 in _trial_period_windows(trial, period):
             keep = (centers >= t0) & (centers <= t1)
             if np.any(keep):
                 trials_X.append(rate[keep])
                 trials_Y.append(design[keep])
+                segments.append(dict(events, times=centers[keep]))
 
     if not trials_X:
         raise ValueError('No usable trials for signals {} in session {}.'.format(signals, session))
-    return trials_X, trials_Y, list(unit_ids), block_names, block_sizes, bin_width, fps
+    return (trials_X, trials_Y, list(unit_ids), block_names, block_sizes, bin_width, fps,
+            segments)
+
+
+def _trial_event_time(trial, event):
+    """Seconds-since-TTL time of a DYNAMICS_EVENTS event in a trial (NaN when missing)."""
+    if event == MOVEMENT_ONSET:
+        onsets = [t for t in (get_timepoint(trial, k) for k in MOVEMENT_ONSET_KEYS)
+                  if t is not None]
+        return min(onsets) if onsets else np.nan
+    t = get_timepoint(trial, event)
+    return np.nan if t is None else t
+
+
+def _segment_arrays(segments):
+    """Flatten pool_alignment_trials segments to the arrays saved with a result (save_alignment)."""
+    out = {'times': np.concatenate([s['times'] for s in segments])}
+    out.update({'event_' + e: np.array([s[e] for s in segments], dtype=float)
+                for e in DYNAMICS_EVENTS})
+    return out
 
 
 # ======================================================================================
@@ -644,13 +759,15 @@ def _null_summary(null):
 
 
 def save_alignment(processed_server, session, comparison, method, result, block_names,
-                   bin_width, fps, period, use_threshold_crossings=False, joint_group='all'):
+                   bin_width, fps, period, use_threshold_crossings=False, joint_group='all',
+                   segments=None):
     """Write one comparison x method result to space_similarity/: JSON summary + companion .npz.
 
     The JSON holds the headline similarity, diagnostics, per-null summaries and the run
     parameters (human-readable, like encoding/); the .npz holds the heavy arrays -- the fitted
-    operators / factors, per-target R2, loadings and the raw null values -- so they can be
-    inspected and the figures redrawn without recomputing.
+    operators / factors, per-target R2, loadings, the raw null values and (with `segments`, a
+    _segment_arrays dict) the per-trial bin times and event times -- so they can be inspected
+    and the figures redrawn without recomputing.
     """
     json_path, npz_path = alignment_paths(processed_server, session, comparison, method,
                                           use_threshold_crossings, joint_group)
@@ -685,6 +802,8 @@ def save_alignment(processed_server, session, comparison, method, result, block_
     for label, ex in result.get('extra_nulls', {}).items():
         for name, null in ex['nulls'].items():
             arrays['extra_null_{}_{}'.format(label, name)] = np.asarray(null['values'], dtype=float)
+    for key, val in (segments or {}).items():
+        arrays['segment_' + key] = np.asarray(val)
     np.savez_compressed(npz_path, **arrays)
     rs('Wrote space similarity {} / {} [{}] -> {}'.format(
         comparison, method, period, os.path.basename(json_path)))
@@ -730,8 +849,8 @@ def _resolve_comparisons(comparisons):
 def run_alignment(server, processed_server, sessions, comparisons=None, methods=METHODS,
                   bin_width=None, use_threshold_crossings=False, drift_correct=False,
                   block_standardize=True, block_whiten=False, block_weights=None, n_pcs=None,
-                  n_pcs_y=None, null='auto', n_null=200, seed=None, overwrite=False,
-                  method_kwargs=None, joint_group=DEFAULT_JOINT_GROUP):
+                  n_pcs_y=None, soft_norm=None, null='auto', n_null=200, seed=None,
+                  overwrite=False, method_kwargs=None, joint_group=DEFAULT_JOINT_GROUP):
     """Compute and save the space-similarity results for each session, comparison and method.
 
     For every session (empty `sessions` -> all under processed_server), comparison (COMPARISONS;
@@ -740,7 +859,9 @@ def run_alignment(server, processed_server, sessions, comparisons=None, methods=
     compare_spaces with the given block handling / null settings, and writes the result to
     space_similarity/ (save_alignment).  Existing outputs are skipped unless `overwrite`.
     `method_kwargs` is an optional {method: {kwarg: value}} of per-method parameters (ranks,
-    alpha, n_delays, ...).  Returns the list of written JSON paths.
+    alpha, n_delays, ...); an 'n_pcs' / 'n_pcs_y' entry replaces the shared n_pcs / n_pcs_y for
+    that method (so DSA can run on every unit and behavioural channel while RRR/CCA use PCs).
+    Returns the list of written JSON paths.
     """
     found = sessions if sessions else meta_session.find_session_dirs(processed_server)
     comps = _resolve_comparisons(comparisons)
@@ -758,7 +879,7 @@ def run_alignment(server, processed_server, sessions, comparisons=None, methods=
                     session, comparison, joint_group))
                 continue
             try:
-                trials_X, trials_Y, unit_ids, block_names, block_sizes, bw, fps = \
+                trials_X, trials_Y, unit_ids, block_names, block_sizes, bw, fps, segments = \
                     pool_alignment_trials(
                         server, processed_server, session, cfg['signals'], bin_width=bin_width,
                         use_threshold_crossings=use_threshold_crossings, period=cfg['period'],
@@ -773,18 +894,22 @@ def run_alignment(server, processed_server, sessions, comparisons=None, methods=
                '{} trial(s).'.format(session, comparison, cfg['period'], joint_group, X.shape[0],
                                      X.shape[1], Y.shape[1], len(block_sizes), len(trials)))
             for method in todo:
+                # a method's own 'n_pcs' / 'n_pcs_y' (DSA: None by default) override the shared
+                kw = dict(mkw.get(method, {}))
                 try:
                     result = compare_spaces(
                         X, Y, method=method, blocks=block_sizes,
                         block_standardize=block_standardize, block_whiten=block_whiten,
-                        block_weights=block_weights, n_pcs=n_pcs, n_pcs_y=n_pcs_y, null=null,
-                        n_null=n_null, trials=trials, seed=seed, **mkw.get(method, {}))
+                        block_weights=block_weights, n_pcs=kw.pop('n_pcs', n_pcs),
+                        n_pcs_y=kw.pop('n_pcs_y', n_pcs_y), soft_norm=soft_norm, null=null,
+                        n_null=n_null, trials=trials, seed=seed, **kw)
                 except Exception as e:  # noqa: BLE001
                     ws('Skipping {} / {} / {}: {}'.format(session, comparison, method, e))
                     continue
                 written.append(save_alignment(
                     processed_server, session, comparison, method, result, block_names, bw, fps,
-                    cfg['period'], use_threshold_crossings, joint_group))
+                    cfg['period'], use_threshold_crossings, joint_group,
+                    _segment_arrays(segments)))
                 _log_result(session, comparison, method, result)
     return written
 
@@ -808,37 +933,49 @@ def _p_text(p):
 
 
 def alignment_analysis(server, processed_server, sessions, comparisons=None, methods=METHODS,
-                       overwrite=False, save=True, **kwargs):
+                       overwrite=False, save=True, plot_dynamics=False, dynamics_trials='average',
+                       dynamics_alignment='normalized', dynamics_event=ALIGN_TIMEPOINT, **kwargs):
     """Compute + save (unless present and not overwrite), then plot from the saved files.
 
     The convenience top-level the driver script calls: runs run_alignment (which skips existing
     outputs unless `overwrite`) and then plot_alignment, which reads back the saved
-    space_similarity/ files.  `kwargs` are forwarded to run_alignment (block handling, null
+    space_similarity/ files (plot_dynamics / dynamics_* select the DSA trial-dynamics figure,
+    see _draw_dsa_dynamics).  `kwargs` are forwarded to run_alignment (block handling, null
     settings, method_kwargs, ...).  Returns the list of figures.
     """
     run_alignment(server, processed_server, sessions, comparisons=comparisons, methods=methods,
                   overwrite=overwrite, **kwargs)
     return plot_alignment(processed_server, sessions, comparisons=comparisons, methods=methods,
                           use_threshold_crossings=kwargs.get('use_threshold_crossings', False),
-                          save=save, joint_group=kwargs.get('joint_group', DEFAULT_JOINT_GROUP))
+                          save=save, joint_group=kwargs.get('joint_group', DEFAULT_JOINT_GROUP),
+                          plot_dynamics=plot_dynamics, dynamics_trials=dynamics_trials,
+                          dynamics_alignment=dynamics_alignment, dynamics_event=dynamics_event)
 
 
 # ======================================================================================
 # Plotting from the saved files
 # ======================================================================================
 def plot_alignment(processed_server, sessions, comparisons=None, methods=METHODS,
-                   use_threshold_crossings=False, save=True, joint_group=DEFAULT_JOINT_GROUP):
+                   use_threshold_crossings=False, save=True, joint_group=DEFAULT_JOINT_GROUP,
+                   plot_dynamics=False, dynamics_trials='average',
+                   dynamics_alignment='normalized', dynamics_event=ALIGN_TIMEPOINT):
     """Draw the saved space-similarity results per session, reading straight from the files.
 
     For each session with saved results, produces a null-vs-observed figure (a grid of
     comparison x method panels: the surrogate null distribution with the observed headline
     marked and the effect size annotated) and, when the data are present, an RRR rank-curve
-    figure and a per-block variance-breakdown figure.  Figures are saved to
-    <session>/prehension_plots/ unless save is False.  Returns the list of figures.
+    figure and a per-block variance-breakdown figure.  With plot_dynamics, also the DSA
+    trial-dynamics figure (_draw_dsa_dynamics: `dynamics_trials` 'average' / 'individual',
+    `dynamics_alignment` 'normalized' / 'aligned' to `dynamics_event`).  Figures are saved to
+    <session>/prehension_plots/ unless save is False.  With DSA results for several sessions,
+    also the across-session figures (_draw_dsa_sessions: actual distances vs null medians per
+    comparison, and actual minus null median), saved to pooled_figures/space_similarity/.
+    Returns the list of figures.
     """
     found = sessions if sessions else meta_session.find_session_dirs(processed_server)
     comps = _resolve_comparisons(comparisons)
     figures = []
+    dsa_by_session = {}     # session -> {comparison: DSA result}, for the across-session figure
     for session in found:
         loaded = {}
         for comparison in comps:
@@ -852,6 +989,9 @@ def plot_alignment(processed_server, sessions, comparisons=None, methods=METHODS
             ws('No saved space-similarity files for session {} (joint group {!r}); run the '
                'analysis first.'.format(session, joint_group))
             continue
+        dsa = {c: _dsa_session_point(loaded[(c, 'dsa')]) for c in comps if (c, 'dsa') in loaded}
+        if dsa:
+            dsa_by_session[session] = dsa
         save_dir = os.path.join(processed_server, session, 'prehension_plots')
         # the combined 'together on one plot' view across comparisons, then the per-comparison
         # detail (null histograms, per-block breakdown)
@@ -867,6 +1007,17 @@ def plot_alignment(processed_server, sessions, comparisons=None, methods=METHODS
                                           use_threshold_crossings, save, joint_group)
         if block_fig is not None:
             figures.append(block_fig)
+        if plot_dynamics and 'dsa' in methods:
+            dyn_fig = _draw_dsa_dynamics(session, comps, loaded, save_dir, use_threshold_crossings,
+                                         save, joint_group, trials=dynamics_trials,
+                                         alignment=dynamics_alignment, event=dynamics_event)
+            if dyn_fig is not None:
+                figures.append(dyn_fig)
+    if len(dsa_by_session) > 1:
+        for relative in (False, True):
+            figures.append(_draw_dsa_sessions(processed_server, sessions, comps, dsa_by_session,
+                                              use_threshold_crossings, save, joint_group,
+                                              relative=relative))
     return figures
 
 
@@ -1126,3 +1277,281 @@ def _draw_block_breakdown(session, comps, loaded, save_dir, use_threshold_crossi
             _joint_group_suffix(joint_group), _suffix(use_threshold_crossings)), fig=fig)
         rs('Saved per-block breakdown for session {}.'.format(session))
     return fig
+
+
+def _draw_dsa_sessions(processed_server, sessions, comps, dsa_by_session,
+                       use_threshold_crossings, save, joint_group='all', relative=False):
+    """DSA across sessions: the observed distances beside the per-session null medians.
+
+    One column per comparison (behavioural space), sharing the distance axis: a swarm of every
+    session's observed DSA distance and, beside it, a swarm of each session's median surrogate-
+    null distance, with the group medians marked.  Lower is more similar, so the actual swarm
+    sitting below the null swarm means the neural dynamics match that behaviour better than its
+    surrogates across sessions.  With `relative`, a single swarm per comparison of each session's
+    observed distance minus its null median, in the metric's own units (below 0 -> closer than
+    the null).  `dsa_by_session` is {session: {comparison: _dsa_session_point}}.  Saved to
+    pooled_figures/space_similarity/<sessions>_alignment_dsa_sessions[_vs_null].  Returns the
+    figure.
+    """
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    from ..tools.cmd_args import sessions_name_stub
+    from ..neural_plotting.common.traces import resolve_pooled_save_dir
+
+    groups = ('actual - null median',) if relative else ('actual', 'null median')
+    colors = _comparison_colors(comps)
+    fig, axs = plt.subplots(nrows=1, ncols=len(comps), squeeze=False, sharey=True,
+                            figsize=(1.0 + 3.6 * len(comps), 4.8))
+    points = [p for dsa in dsa_by_session.values() for p in dsa.values()]
+    metric = points[0]['metric'] if points else 'distance'
+    surrogates = sorted({p['surrogate'] for p in points})
+    for ax, comparison in zip(axs[0], comps):
+        rows = [dsa[comparison] for dsa in dsa_by_session.values() if comparison in dsa]
+        series = [np.array([r[key] for r in rows], dtype=float)
+                  for key in ('observed', 'null_median')]
+        if relative:
+            series = [series[0] - series[1]]
+        series = [v[np.isfinite(v)] for v in series]
+        for i, (vals, color) in enumerate(zip(series, (colors[comparison], '0.6'))):
+            if not vals.size:
+                continue
+            sns.swarmplot(x=[groups[i]] * vals.size, y=vals, order=groups, ax=ax, color=color,
+                          size=5, alpha=0.8)
+            med = float(np.median(vals))
+            ax.plot([i - 0.3, i + 0.3], [med, med], color='k', linewidth=2.0)
+            ax.annotate('med {:.3f}'.format(med), (i, med), textcoords='offset points',
+                        xytext=(6, 2), fontsize=7)
+        ax.set_xticks(range(len(groups)))
+        ax.set_xticklabels(['{}\n(n={})'.format(g, v.size) for g, v in zip(groups, series)],
+                           fontsize=8)
+        ax.set_xlim(-0.6, len(groups) - 0.4)
+        ax.set_xlabel('')
+        if relative:
+            ax.axhline(0.0, color='0.6', linewidth=0.8, linestyle=':')
+        ax.set_title('{} [{}]'.format(COMPARISONS[comparison]['alias'],
+                                      COMPARISONS[comparison]['label']), fontsize=9)
+        ax.tick_params(labelsize=6)
+    axs[0][0].set_ylabel('{}{}  (lower = more similar)'.format(
+        metric, ' - null median' if relative else ''), fontsize=8)
+    fig.suptitle('DSA across {} sessions: actual distance {} median {} null{}'.format(
+        len(dsa_by_session), 'minus' if relative else 'vs', '/'.join(surrogates),
+        ' (threshold crossings)' if use_threshold_crossings else ''))
+    fig.tight_layout(rect=(0, 0, 1, 0.94))
+    if save:
+        save_dir = resolve_pooled_save_dir(processed_server, SPACE_SIMILARITY_SUBDIR, True)
+        plotting.savefig(save_dir, '{}_alignment_dsa_sessions{}{}{}'.format(
+            sessions_name_stub(sessions), '_vs_null' if relative else '',
+            _joint_group_suffix(joint_group), _suffix(use_threshold_crossings)), fig=fig)
+        rs('Saved DSA across-session figure of {} session(s) -> {}.'.format(
+            len(dsa_by_session), save_dir))
+    return fig
+
+
+def _dsa_session_point(data):
+    """One session's DSA headline for _draw_dsa_sessions: observed distance + null median.
+
+    The null median is taken from the saved .npz draws, else from the JSON summary; missing
+    values are NaN (dropped when drawn).
+    """
+    observed, null, values = _direction_series(data, 'x_to_y')
+    if values is not None and np.any(np.isfinite(values)):
+        median = float(np.nanmedian(values))
+    else:
+        median = null.get('null_median')
+    return {'observed': np.nan if observed is None else float(observed),
+            'null_median': np.nan if median is None else float(median),
+            'metric': data.get('metric', 'distance'), 'surrogate': null.get('surrogate', '-')}
+
+
+def _draw_dsa_dynamics(session, comps, loaded, save_dir, use_threshold_crossings, save,
+                       joint_group='all', trials='average', alignment='normalized',
+                       event=ALIGN_TIMEPOINT):
+    """The neural and behavioural dynamics DSA compared, through time and in state space.
+
+    One row per comparison with a saved DSA result: the top DYNAMICS_N_PCS PCs of the neural (X)
+    and behavioural (Y) DSA spaces through time, PC1 vs PC2 of each (o = start, s = end), and
+    both operators' eigenvalues on the complex plane (the spectra the Wasserstein metric
+    compares; on the unit circle a mode neither grows nor decays).  Solid lines are the data,
+    dashed the operator's autonomous rollout from each trial's first delay window -- how much of
+    the dynamics the fitted linear model reproduces (axes are scaled to the data, so a diverging
+    rollout leaves the frame).  `trials`: 'average' (default) the across-trial mean, or
+    'individual' every trial (thin).  `alignment`: 'normalized' (default) resamples each trial
+    onto normalized time 0..1; 'aligned' lines the trials up in seconds relative to `event`
+    (DYNAMICS_EVENTS), averaging each bin over the trials reaching it (bins reached by fewer
+    than half of them are dropped).  This mirrors the trial views of the DSA examples / paper
+    (condition-averaged trajectories over faint single trials; operator rollouts, Fig. 4b,d,e,i).
+    Returns None when no comparison has the saved trajectories (re-run with --overwrite).
+    """
+    import matplotlib.pyplot as plt
+
+    rows = [c for c in comps if 'fit_traj_x' in (loaded.get((c, 'dsa')) or {}).get('arrays', {})]
+    if not rows:
+        if any((c, 'dsa') in loaded for c in comps):
+            ws('Saved DSA results for session {} hold no trial trajectories; re-run with '
+               '--overwrite to plot the dynamics.'.format(session))
+        return None
+    individual = trials == 'individual'
+    fig, axs = plt.subplots(nrows=len(rows), ncols=5, squeeze=False,
+                            figsize=(23, 3.8 * len(rows)))
+    for ax_row, comparison in zip(axs, rows):
+        data = loaded[(comparison, 'dsa')]
+        arrays = data['arrays']
+        name = '{} [{}]'.format(COMPARISONS[comparison]['alias'], comparison)
+        for i_s, (space, label) in enumerate((('x', 'neural'), ('y', 'behaviour'))):
+            try:
+                stacks = []
+                for key in ('fit_traj_', 'fit_traj_pred_'):
+                    axis, stack = _segment_time_courses(
+                        arrays[key + space], arrays['fit_trial_lengths'], alignment,
+                        arrays.get('segment_times'), arrays.get('segment_event_' + event),
+                        data.get('bin_width_s'))
+                    stacks.append(stack)
+            except (ValueError, TypeError) as e:
+                ws('{} / {}: cannot line up the {} trials ({}); skipping.'.format(
+                    session, comparison, label, e))
+                ax_row[i_s].axis('off')
+                ax_row[2 + i_s].axis('off')
+                continue
+            lines, rollout = _dynamics_lines(stacks[0], stacks[1], individual)
+            _draw_time_courses(ax_row[i_s], axis, lines, rollout, individual)
+            ax_row[i_s].set_xlabel('normalized time' if alignment == 'normalized'
+                                   else 's from {}'.format(event), fontsize=8)
+            ax_row[i_s].set_title('{} -- {} PCs through time'.format(name, label), fontsize=8)
+            _draw_state_space(ax_row[2 + i_s], lines, rollout, individual, 'C{}'.format(i_s))
+            ax_row[2 + i_s].set_title('{} -- {} PC1 vs PC2'.format(name, label), fontsize=8)
+        _draw_eigenvalues(ax_row[4], data)
+    aligned_to = ', ' + event if alignment == 'aligned' else ''
+    fig.suptitle('DSA dynamics ({} trials, {} time{}; solid = data, dashed = DMD rollout) -- '
+                 '{}{}'.format(trials, alignment, aligned_to, session,
+                               ' (threshold crossings)' if use_threshold_crossings else ''))
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    if save:
+        plotting.savefig(save_dir, 'alignment_dsa_dynamics_{}_{}{}{}{}'.format(
+            trials, alignment, aligned_to.replace(', ', '_'), _joint_group_suffix(joint_group),
+            _suffix(use_threshold_crossings)), fig=fig)
+        rs('Saved DSA dynamics figure for session {}.'.format(session))
+    return fig
+
+
+def _segment_time_courses(values, lengths, alignment='normalized', times=None, events=None,
+                          bin_width=None):
+    """Per-trial rows of `values` on a shared time axis: (axis, stack (n_trials, n_time, k)).
+
+    `values` holds the concatenated trials (`lengths` rows each).  'normalized' resamples every
+    trial of >= 2 bins onto DYNAMICS_N_NORM points of normalized time 0..1; 'aligned' places each
+    trial's bins, by their `times` relative to the trial's `events` entry, on a common grid of
+    `bin_width` steps (NaN where a trial does not reach; trials without the event are left out).
+    Non-finite values (a diverging rollout) become NaN.
+    """
+    values = np.where(np.isfinite(values), values, np.nan)
+    slices = ss.blocks_from_sizes([int(n) for n in lengths])
+    if alignment == 'normalized':
+        axis = np.linspace(0.0, 1.0, DYNAMICS_N_NORM)
+        stack = [np.column_stack([np.interp(axis, np.linspace(0.0, 1.0, b - a), values[a:b, j])
+                                  for j in range(values.shape[1])])
+                 for a, b in slices if b - a >= 2]
+        if not stack:
+            raise ValueError('no trial has 2 or more bins')
+        return axis, np.array(stack)
+    keep = [i for i, ev in enumerate(events) if np.isfinite(ev)]
+    if not keep:
+        raise ValueError('no trial has the alignment event')
+    rel = {i: times[slices[i][0]:slices[i][1]] - events[i] for i in keep}
+    lo = min(r[0] for r in rel.values())
+    n_bins = int(np.rint((max(r[-1] for r in rel.values()) - lo) / bin_width)) + 1
+    axis = lo + bin_width * np.arange(n_bins)
+    stack = np.full((len(keep), n_bins, values.shape[1]), np.nan)
+    for row, i in enumerate(keep):
+        idx = np.clip(np.rint((rel[i] - lo) / bin_width).astype(int), 0, n_bins - 1)
+        stack[row, idx] = values[slices[i][0]:slices[i][1]]
+    return axis, stack
+
+
+def _dynamics_lines(data_stack, rollout_stack, individual):
+    """(data, rollout) lines to draw: every trial, or the across-trial mean as a single line.
+
+    The mean is kept only over time bins at least half the trials reach (always all of them in
+    normalized time); the rollout mean ignores diverged (NaN) trials.
+    """
+    if individual:
+        return data_stack, rollout_stack
+    reached = np.sum(np.isfinite(data_stack[:, :, 0]), axis=0) >= max(1.0, data_stack.shape[0] / 2)
+    out = []
+    for stack in (data_stack, rollout_stack):
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)     # all-NaN bins -> NaN
+            mean = np.nanmean(stack, axis=0)
+        mean[~reached] = np.nan
+        out.append(mean[None])
+    return out
+
+
+def _data_limits(values, pad=0.05):
+    """(lo, hi) axis range of the finite values, padded; (0, 1) when there are none."""
+    values = np.asarray(values)
+    finite = values[np.isfinite(values)]
+    if not finite.size:
+        return 0.0, 1.0
+    lo, hi = float(finite.min()), float(finite.max())
+    margin = pad * (hi - lo) or 1.0
+    return lo - margin, hi + margin
+
+
+def _draw_time_courses(ax, axis, lines, rollout, individual):
+    """Each PC through time (one colour per PC): data solid, operator rollout dashed."""
+    import matplotlib.pyplot as plt
+
+    cmap = plt.get_cmap('tab10')
+    lw, alpha = (0.6, 0.3) if individual else (1.6, 1.0)
+    for j in range(lines.shape[2]):
+        for i, (d, p) in enumerate(zip(lines, rollout)):
+            ax.plot(axis, d[:, j], color=cmap(j), linewidth=lw, alpha=alpha,
+                    label='PC{}'.format(j + 1) if i == 0 else None)
+            ax.plot(axis, p[:, j], color=cmap(j), linewidth=lw, alpha=alpha, linestyle='--')
+    ax.plot([], [], 'k--', linewidth=1.0, label='DMD rollout')
+    ax.set_ylim(*_data_limits(lines))
+    if axis[0] < 0 < axis[-1]:
+        ax.axvline(0.0, color='k', linewidth=0.8, linestyle=':')
+    ax.tick_params(labelsize=6)
+    ax.legend(fontsize=6, loc='best')
+
+
+def _draw_state_space(ax, lines, rollout, individual, color):
+    """PC1 vs PC2 trajectories: data solid (o = start, s = end), operator rollout dashed."""
+    if lines.shape[2] < 2:
+        ax.axis('off')
+        return
+    lw, alpha = (0.6, 0.3) if individual else (1.6, 1.0)
+    for d, p in zip(lines, rollout):
+        ax.plot(d[:, 0], d[:, 1], color=color, linewidth=lw, alpha=alpha)
+        ax.plot(p[:, 0], p[:, 1], color=color, linewidth=lw, alpha=alpha, linestyle='--')
+        finite = np.flatnonzero(np.isfinite(d[:, 0]) & np.isfinite(d[:, 1]))
+        if finite.size and not individual:
+            ax.plot(*d[finite[0], :2], 'o', color=color, markersize=5)
+            ax.plot(*d[finite[-1], :2], 's', color=color, markersize=5)
+    ax.set_xlim(*_data_limits(lines[:, :, 0]))
+    ax.set_ylim(*_data_limits(lines[:, :, 1]))
+    ax.set_xlabel('PC1', fontsize=8)
+    ax.set_ylabel('PC2', fontsize=8)
+    ax.tick_params(labelsize=6)
+
+
+def _draw_eigenvalues(ax, data):
+    """Both DSA operators' eigenvalues on the complex plane, with the unit circle."""
+    theta = np.linspace(0.0, 2 * np.pi, 200)
+    ax.plot(np.cos(theta), np.sin(theta), color='0.6', linewidth=0.8, linestyle=':')
+    diag = data.get('diagnostics', {})
+    for i_s, (space, label, marker) in enumerate((('x', 'neural', 'o'), ('y', 'behaviour', 'x'))):
+        eig = np.asarray(data['arrays']['fit_eig_' + space])
+        ax.scatter(eig.real, eig.imag, marker=marker, s=18, color='C{}'.format(i_s),
+                   label='{} (n_delays={}, rank={})'.format(
+                       label, diag.get('n_delays_' + space), diag.get('rank_' + space)))
+    ax.set_aspect('equal')
+    ax.set_xlabel('Re', fontsize=8)
+    ax.set_ylabel('Im', fontsize=8)
+    similarity = data.get('similarity')
+    ax.set_title('DMD eigenvalues -- {} = {}'.format(
+        data.get('metric'), 'n/a' if similarity is None else '{:.3f}'.format(similarity)),
+        fontsize=8)
+    ax.tick_params(labelsize=6)
+    ax.legend(fontsize=6, loc='best')

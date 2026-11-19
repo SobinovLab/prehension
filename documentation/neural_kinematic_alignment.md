@@ -70,10 +70,11 @@ Surrogates (in `tools.space_similarity.SURROGATES`; each transforms `Y` with `X`
 Per-method **primary** null (`DEFAULT_NULL`): `circular_shift` for RRR/CCA, `phase_randomize`
 (independent) for DSA. Pass `null='all'` to compute all four, or a name / list of names.
 
-> **DSA nulls are special.** DSA compares *dynamics*, and the operator is fit on the *pooled*
+> **DSA nulls are special.** DSA compares *dynamics*, and the operator pools the within-trial
 > transitions, so `circular_shift` (a time shift) and `trial_shuffle` (a reordering) leave it
 > essentially unchanged — they are **uninformative** for DSA. Use `phase_randomize` (independent)
-> or `time_shuffle`.
+> or `time_shuffle`. Only the behavioural operator is refit per surrogate (at its chosen
+> `n_delays` / rank).
 
 `n_null`: 200 for a stable z / percentile; ~1000 for a publishable p-value.
 
@@ -89,10 +90,10 @@ The defaults target `T ~ 1e3–1e4` bins (a session of trials at `1/fps`) and `N
 * **Bin width** — the session kinematic/video period `1/fps` (as in encoding/decoding). *Matters
   a lot*: wider bins give fewer, less autocorrelated samples; narrower give more samples but make
   the result depend on the smoothing. This is the single biggest lever on every method.
-* **`n_pcs` (reduce X to its top PCs before the comparison)** — *matters a lot for CCA/DSA* when
-  `N` approaches `T`; 20–40 neural PCs usually keep the population structure while removing the
-  directions that let CCA/DSA overfit. *Matters little for RRR* (the rank constraint already
-  regularizes).
+* **`n_pcs` (reduce X to its top PCs before RRR/CCA)** — *matters a lot for CCA* when `N`
+  approaches `T`; 20–40 neural PCs usually keep the population structure while removing the
+  directions that let CCA overfit. *Matters little for RRR* (the rank constraint already
+  regularizes). DSA does not use it; it has its own `--dsa_n_pcs` (off by default).
 * **Block standardization** — on by default; without it a high-variance block dominates. Whiten
   and/or weight blocks when you want each block to contribute independently of its raw variance
   or channel count.
@@ -111,7 +112,8 @@ The defaults target `T ~ 1e3–1e4` bins (a session of trials at `1/fps`) and `N
   number of dimensions with `--n_pcs_y K`, choosing **K ≤ the smallest comparison's channel
   count** (the joint-angle DOF count) so all three enter with exactly `K` behavioural predictors.
   It mixes the blocks, so the per-block breakdown is disabled when it is set. This is the
-  recommended knob when a comparison's advantage might just be extra dimensionality.
+  recommended knob when a comparison's advantage might just be extra dimensionality. It applies to
+  RRR/CCA only; DSA has its own `--dsa_n_pcs_y` (off by default).
 
 ### RRR — reduced-rank regression
 
@@ -151,23 +153,41 @@ The defaults target `T ~ 1e3–1e4` bins (a session of trials at `1/fps`) and `N
 
 ### DSA — dynamical similarity analysis
 
-* **Delay-embedding dimension `n_delays` and lag `delay`** — **the parameters DSA is most
-  sensitive to.** `n_delays * delay * bin_width` should cover roughly one characteristic
-  timescale of the dynamics (often ~10–50 bins for reach dynamics); too small misses the
-  dynamics, too large inflates the operator and needs more data. **Sweep both and report the
-  range** — never trust a single `(n_delays, delay)`.
-* **Operator rank** — the HAVOK/DMD reduced rank; set it from the delay-embedded singular
-  spectrum (enough modes for ~90–95% variance, often 5–20). *Moderate sensitivity*: too low
-  collapses distinct dynamics together, too high fits noise.
-* **Data per condition** — DSA needs enough consecutive samples to fit the operator (at least a
-  few hundred bins per system, more with larger `n_delays`/rank). With short trials, pool trials
-  (the operator is fit on within-trial transitions).
-* **Optional packages** — the canonical metric from the [`DSA`](https://github.com/mitchellostrow/DSA)
-  package is used when importable (`use_package='auto'`); otherwise an explicit
-  delay-embed → DMD → Procrustes-over-vector-fields fallback runs. `PyDMD` (`pip install pydmd`)
-  is used for the reduced operator when available (`use_pydmd='auto'`); the built-in numpy
-  least-squares fit is exact, so the fallback is not an approximation. Passing `use_package=True`
-  / `use_pydmd=True` raises a clear `ImportError` naming the pip install if the package is missing.
+Follows Ostrow et al. 2026, *A metric for comparing complex systems by their dynamics*, and its
+[`DSA`](https://github.com/mitchellostrow/DSA) package (v2), re-implemented in numpy/scipy (no
+torch / POT dependency):
+
+1. each trial is delay-embedded on its own (no delay vector or transition crosses a trial
+   boundary), the embeddings are stacked into one Hankel matrix `H = V S U'`;
+2. the HAVOK DMD operator is the ridge least-squares map between the leading `rank` whitened
+   coordinates (columns of `V`) `steps_ahead` bins apart, within trials;
+3. the two operators are compared by the **2-Wasserstein distance between their eigenvalues**
+   (default, `--dsa_metric wasserstein`) or by **Procrustes over vector fields**
+   (`--dsa_metric pavf`, angular score, both operators unit-norm and zero-padded to a common size).
+
+* **Delay-embedding dimension `n_delays` and rank** — **the parameters DSA is most sensitive
+  to.** Pass several values (`--n_delays 5 10 15 --dsa_rank 10 20 30`) and each space's pair is
+  tuned on held-out trials (last 20%) at the **AIC minimum among the combinations whose mean
+  ResDMD residual has not jumped** (more than 10× the grid's smallest, `RESIDUAL_TOL`) — the
+  paper selects at the minima of both curves, because AIC keeps improving as noise modes are
+  added while the residual jumps. The AIC, MASE and residual grids are saved
+  (`diagnostics.sweep_x` / `sweep_y`). The paper used 10–16 delays with ranks 18–38 (neural,
+  10 PCs) and 8–28 (kinematics) at 10 ms bins; a rank above `n_delays × channels` is skipped.
+* **Metric** — Wasserstein compares timescales/frequencies (eigenvalues are basis-invariant), is
+  deterministic and cheap (fast nulls). PAVF additionally sees non-normal (transient) structure;
+  `nonnormality_x` / `nonnormality_y` in the diagnostics say whether that matters (≈0 → both agree).
+* **`steps_ahead`** (`--dsa_steps_ahead`) — the prediction horizon; 1 compares the fastest
+  dynamics, larger values weight slower timescales (the paper's multi-timescale DSA).
+* **Preprocessing** — by default DSA runs on every normalized unit and every block-standardized
+  behavioural channel, with no PCA of either space (the HAVOK SVD already reduces each delay
+  embedding to `rank` dimensions). The paper soft-normalizes units (`--soft_norm 5`: divide by
+  `std + 5` instead of z-scoring) and reduces to ~10 PCs (`--dsa_n_pcs 10`) first;
+  `--dsa_n_pcs_y K` does the same for the behaviour. Both make the SVDs cheaper but drop
+  low-variance dynamics before the fit. The shared `--n_pcs` / `--n_pcs_y` do not affect DSA.
+* **Data per trial** — every trial needs more bins than `(n_delays − 1) × delay + steps_ahead`;
+  shorter trials are left out of the fit.
+* **Operator fit diagnostics** — `dmd_fit_x` / `dmd_fit_y` (in-sample AIC, MASE vs the
+  persistence baseline, mean ResDMD residual), `explained_variance_x/y` of the kept modes.
 
 ---
 
@@ -197,6 +217,24 @@ was not given, the plotting reads straight from them (per session, into `prehens
 * `alignment_rrr_overlay` — RRR held-out R² vs rank with every comparison overlaid, one panel per
   direction (X→Y, Y→X).
 * `alignment_blocks` — per-block variance breakdown (skipped when `--n_pcs_y` mixes the blocks).
+* `<sessions>_alignment_dsa_sessions` (several sessions with DSA results; saved to
+  `<processed_server>/pooled_figures/space_similarity/`) — one column per comparison sharing the
+  distance axis: a swarm of every session's observed DSA distance beside a swarm of each
+  session's median null distance, group medians marked. Lower is more similar, so the actual
+  swarm sitting below the null swarm means the match holds across sessions.
+* `<sessions>_alignment_dsa_sessions_vs_null` — the same per comparison, but one swarm of each
+  session's observed distance minus its null median, in the metric's own (Wasserstein) units;
+  below the dotted 0 line → closer than the null.
+* `alignment_dsa_dynamics_<trials>_<alignment>[_<event>]` (with `--plot_dynamics`) — the
+  dynamics DSA compared, one row per comparison: the top 3 PCs of the neural and of the
+  behavioural DSA space through time, PC1 vs PC2 of each, and both operators' eigenvalues on the
+  complex plane. Solid = data, dashed = the operator's autonomous rollout from each trial's first
+  delay window (the paper's generative check). `--dynamics_trials average` (default) or
+  `individual`; `--dynamics_alignment normalized` (default; each trial resampled onto 0..1) or
+  `aligned` (seconds from `--dynamics_event`: `movement_onset`, `first_grasp_start` (default),
+  `release`, `hand_retreat_time`; bins reached by fewer than half the trials are dropped). The
+  trajectories are saved in the DSA `.npz` (`fit_traj_*`, `fit_trial_lengths`, `segment_*`), so
+  results computed before this option need `--overwrite` once.
 
 ## CLI examples
 
@@ -217,7 +255,15 @@ py -3.11 prehension_scripts/analysis/neural_kinematic_alignment.py <preset> --se
 py -3.11 prehension_scripts/analysis/neural_kinematic_alignment.py <preset> --sessions 2021_04_29 \
     --comparison B C --method cca --n_pcs 30 --alpha 1.0 --null all --n_null 1000
 
-# DSA sweep of the delay-embedding dimension, block weighting on the concatenated Y
+# DSA on every soft-normalized unit (no PCA), n_delays / rank tuned per space at the AIC
+# minimum, Wasserstein metric; plot the trial-averaged dynamics (normalized time).
+# Add --dsa_n_pcs 10 to reduce to 10 neural PCs first, as in Ostrow et al. 2026.
 py -3.11 prehension_scripts/analysis/neural_kinematic_alignment.py <preset> --sessions 2021_04_29 \
-    --method dsa --n_delays 20 --delay 1 --dsa_rank 10 --block_weights equal --overwrite
+    --method dsa --soft_norm 5 --n_delays 5 10 15 --dsa_rank 5 10 20 30 \
+    --plot_dynamics --overwrite
+
+# replot the dynamics from the saved files: individual trials aligned to the first grasp
+py -3.11 prehension_scripts/analysis/neural_kinematic_alignment.py <preset> --sessions 2021_04_29 \
+    --method dsa --plot_dynamics --dynamics_trials individual --dynamics_alignment aligned \
+    --dynamics_event first_grasp_start
 ```

@@ -12,10 +12,14 @@ any of them.  Three families:
     function of rank and the B = A @ C factorization, run in either direction;
   * canonical correlation analysis (cca_fit / cca_cv): (ridge-regularized) canonical
     correlations, weights, loadings and a held-out cross-validated version;
-  * dynamical similarity analysis (dsa_distance and its pieces delay_embed / dmd_operator /
-    procrustes_vector_field_distance): a delay-embedded linear (HAVOK/DMD) operator per
-    system compared up to an orthogonal change of basis, wrapping the ``DSA`` package when it
-    is importable and falling back to an explicit implementation otherwise.
+  * dynamical similarity analysis (dsa_distance and its pieces delay_embed_trials / havok_dmd
+    / wasserstein_eig_distance / procrustes_vector_field_distance), following Ostrow et al.
+    2026 ("A metric for comparing complex systems by their dynamics") and its ``DSA`` package
+    (https://github.com/mitchellostrow/DSA): a within-trial delay-embedded HAVOK DMD operator
+    per system, compared by the 2-Wasserstein distance between their eigenvalues (default) or
+    by Procrustes over vector fields, plus the operator diagnostics used to tune and check it
+    (havok_predict, dmd_fit_stats -- AIC / MASE / ResDMD residual --, sweep_havok_dmd,
+    nonnormality).  Implemented in numpy/scipy, so the package (torch, POT) is not needed.
 
 The surrogate generators (time_shuffle, circular_shift, phase_randomize, trial_shuffle) and
 effect_size turn any scalar similarity into an effect size against a null.  These operate
@@ -420,6 +424,19 @@ def _safe_corr(a, b):
 # --------------------------------------------------------------------------------------
 # Dynamical Similarity Analysis (DSA)
 # --------------------------------------------------------------------------------------
+# The operator comparison: 'wasserstein' (the paper's default -- 2-Wasserstein distance between
+# the eigenvalue spectra) or 'pavf' (Procrustes Analysis over Vector Fields, the original DSA).
+DSA_METRICS = ('wasserstein', 'pavf')
+
+# Reseed interval of the predictions scored by dmd_fit_stats (the DSA sweeps' prediction mode):
+# every DMD_RESEED bins the prediction restarts from the true state.
+DMD_RESEED = 5
+
+# sweep_havok_dmd excludes (n_delays, rank) combinations whose mean ResDMD residual exceeds this
+# multiple of the grid's smallest (noise modes entering the operator) before taking the AIC minimum.
+RESIDUAL_TOL = 10.0
+
+
 def delay_embed(X, n_delays, delay=1):
     """Hankel delay embedding: stack `n_delays` lagged copies of X (spacing `delay`).
 
@@ -437,97 +454,267 @@ def delay_embed(X, n_delays, delay=1):
     return np.concatenate(cols, axis=1)
 
 
-def dmd_operator(Z, rank=None, use_pydmd='auto'):
-    """Least-squares linear operator A with Z_{t+1} ~ A Z_t, optionally SVD-reduced to `rank`.
+def delay_embed_trials(X, n_delays, delay=1, trials=None):
+    """Per-trial delay embeddings of the rows of X: one delay_embed array per trial.
 
-    Fits the DMD / HAVOK linear map on the (delay-embedded) state Z (T, k): when `rank` is
-    given the state is first projected onto its top-`rank` singular directions (the HAVOK
-    reduction), and A is the reduced-space operator.  Returns (A, basis) where A is (r, r)
-    and basis is (k, r) mapping the full state -> reduced coordinates (identity when rank is
-    None / >= k).
-
-    `use_pydmd`: 'auto' (default) uses the reduced operator (``dmd.operator.as_numpy_array``)
-    from the ``PyDMD`` package when it is importable and a rank is given, and falls back to
-    the numpy least-squares fit otherwise; True requires PyDMD (raises an ImportError naming
-    the pip install if missing); False forces the numpy fit.  The numpy fit is the exact
-    reduced-space least-squares operator, so the fallback is not an approximation -- PyDMD is
-    only an alternative/validated backend.
+    The rows of X are concatenated trials (`trials` = per-trial row counts; None -> a single
+    trial), so each trial is embedded on its own and no delay vector straddles a trial
+    boundary.  A trial too short to embed (rows <= the embedding span) is returned as None, so
+    the list stays index-aligned with `trials`.
     """
-    Z = np.asarray(Z, dtype=float)
-    Z1, Z2 = Z[:-1], Z[1:]
-    if rank is not None and rank < Z.shape[1]:
-        # project onto the leading singular directions of the state (the HAVOK spatial modes)
-        _, _, Vt = np.linalg.svd(Z1, full_matrices=False)
-        basis = Vt[:rank].T                       # (k, r)
-        A = _pydmd_reduced_operator(Z, rank, use_pydmd)
-        if A is None:
-            Z1r, Z2r = Z1 @ basis, Z2 @ basis
-            A = Z2r.T @ Z1r @ np.linalg.pinv(Z1r.T @ Z1r)
-        return A, basis
-    if use_pydmd is True:
-        raise ImportError(
-            "use_pydmd=True requires a rank (PyDMD fits a rank-reduced operator); pass a rank "
-            "or use_pydmd=False.")
-    A = Z2.T @ Z1 @ np.linalg.pinv(Z1.T @ Z1)
-    return A, np.eye(Z.shape[1])
+    X = np.asarray(X, dtype=float)
+    span = (n_delays - 1) * delay
+    slices = _trial_slices(X.shape[0], trials) if trials else [(0, X.shape[0])]
+    return [delay_embed(X[a:b], n_delays, delay) if b - a > span else None for a, b in slices]
 
 
-def _pydmd_reduced_operator(Z, rank, use_pydmd):
-    """Reduced DMD operator (r, r) via PyDMD, or None to signal the numpy fallback.
+def _havok_svd(X, n_delays, delay, trials, steps_ahead):
+    """SVD of the stacked per-trial Hankel matrix and its within-trial time-shifted pairs.
 
-    Honours `use_pydmd` ('auto'/True/False): returns None (fall back) when PyDMD is absent
-    and use_pydmd != True, and raises a clear ImportError naming the pip install when it is
-    required (True) but missing.
+    H (rows = embedded samples of every trial) = V S U'; returns (U, S, V_minus, V_plus) where
+    V_minus / V_plus are the rows of V `steps_ahead` bins apart *within* a trial (the pairs the
+    operator is fit on).  Numerically zero singular values are dropped.  Shared by every rank,
+    so a rank sweep needs one SVD per embedding (havok_dmd, sweep_havok_dmd).
     """
-    if use_pydmd is False:
-        return None
-    try:
-        from pydmd import DMD
-    except Exception:  # noqa: BLE001 - not installed / import error
-        if use_pydmd is True:
-            raise ImportError(
-                "The 'PyDMD' package is required for use_pydmd=True but is not importable. "
-                "Install it with `pip install pydmd`, or pass use_pydmd=False (or 'auto') to "
-                "use the built-in numpy least-squares DMD fit.")
-        return None
-    dmd = DMD(svd_rank=int(rank))
-    dmd.fit(Z.T)                                   # PyDMD expects (space, time)
-    # the reduced DMD operator can be complex (conjugate eigenpairs); the Procrustes
-    # comparison is over real operators, so take the real part (imaginary parts cancel for
-    # real data and are tiny otherwise)
-    return np.real(np.asarray(dmd.operator.as_numpy_array))
+    s = int(steps_ahead)
+    H_trials = [h for h in delay_embed_trials(X, n_delays, delay, trials)
+                if h is not None and h.shape[0] > s]
+    if not H_trials:
+        raise ValueError('No trial is long enough for n_delays={}, delay={}, steps_ahead={}.'
+                         .format(n_delays, delay, s))
+    U, S, Vh = np.linalg.svd(np.vstack(H_trials).T, full_matrices=False)
+    keep = S > (S[0] * 1e-10 if S.size else 0)
+    if not np.any(keep):
+        raise ValueError('The delay-embedded data have no variance (all-zero Hankel matrix).')
+    U, S, V = U[:, keep], S[keep], Vh[keep].T
+    edges = blocks_from_sizes([h.shape[0] for h in H_trials])
+    V_minus = np.vstack([V[a:b - s] for a, b in edges])
+    V_plus = np.vstack([V[a + s:b] for a, b in edges])
+    return U, S, V_minus, V_plus
 
 
-def procrustes_vector_field_distance(A1, A2, n_restarts=5, n_iter=200, lr=0.05, seed=None):
-    """Distance between two linear vector fields up to an orthogonal change of basis.
+def _havok_model(svd, rank, lamb, n_delays, delay, steps_ahead):
+    """Ridge least-squares operator on the leading `rank` whitened coordinates of a _havok_svd."""
+    U, S, V_minus, V_plus = svd
+    r = S.size if rank is None else int(np.clip(rank, 1, S.size))
+    Vm, Vp = V_minus[:, :r], V_plus[:, :r]
+    A = np.linalg.solve(Vm.T @ Vm + lamb * np.eye(r), Vm.T @ Vp).T
+    return {'A': A, 'U': U[:, :r], 'S': S[:r], 'rank': r,
+            'explained_variance': float(np.sum(S[:r] ** 2) / np.sum(S ** 2)),
+            'n_delays': int(n_delays), 'delay': int(delay), 'steps_ahead': int(steps_ahead),
+            'lamb': float(lamb)}
 
-    Minimizes f(C) = ||A1 C - C A2||_F over the orthogonal group O(k) by projected gradient
-    descent (retracting to the nearest orthogonal matrix each step) from several random
-    starts, then normalizes by the operators' scale.  This is the Procrustes-over-vector-
-    fields comparison at the heart of DSA (Ostrow et al. 2023): two systems are similar when
-    one operator becomes the other under a rotation of the state space.  A1 and A2 must be
-    square and the same size (the caller truncates to a common rank).  Returns
-    (distance, C_best) with distance in [0, ~2]; 0 means the fields coincide under C_best.
+
+def havok_dmd(X, n_delays=10, delay=1, rank=None, trials=None, steps_ahead=1, lamb=1e-8):
+    """HAVOK (delay-embedded) DMD operator of X, fit within trials -- the DSA package's DMD.
+
+    Each trial is delay-embedded on its own, the embeddings are stacked into one Hankel matrix
+    H = V S U', and the operator is the ridge (`lamb`) least-squares map between the leading
+    `rank` right singular vectors (the whitened eigen-time-delay coordinates) `steps_ahead`
+    bins apart, v_{t+s} ~ A v_t, using only pairs within a trial (Ostrow et al. 2023, 2026;
+    ``DSA.DMD``).  Fitting in the whitened V coordinates, rather than the unscaled projected
+    state, matches the package: it changes A only by a (non-orthogonal) similarity, so the
+    eigenvalues -- the Wasserstein metric -- are unaffected but PAVF scores are.  steps_ahead
+    is the prediction horizon (larger -> slower timescales, the paper's multi-timescale DSA).
+    rank None -> every non-zero mode.  Returns a dict: 'A' (rank, rank), 'U' / 'S' (the
+    leading Hankel singular vectors / values, for projecting and predicting), 'rank',
+    'explained_variance' (of H by the kept modes), 'n_delays', 'delay', 'steps_ahead', 'lamb'.
     """
-    A1, A2 = np.asarray(A1, dtype=float), np.asarray(A2, dtype=float)
-    if A1.shape != A2.shape or A1.shape[0] != A1.shape[1]:
-        raise ValueError('procrustes_vector_field_distance needs two square operators of the '
-                         'same size; got {} and {}.'.format(A1.shape, A2.shape))
-    k = A1.shape[0]
+    svd = _havok_svd(X, n_delays, delay, trials, steps_ahead)
+    return _havok_model(svd, rank, lamb, n_delays, delay, steps_ahead)
+
+
+def _whitened_trials(model, X, trials):
+    """[(row slice, whitened coordinates (n_embedded, rank) or None), ...] per trial of X."""
+    to_v = model['U'] / model['S']                 # embedded row -> whitened coordinates
+    slices = _trial_slices(X.shape[0], trials) if trials else [(0, X.shape[0])]
+    H_trials = delay_embed_trials(X, model['n_delays'], model['delay'], trials)
+    return [(sl, None if H is None or H.shape[0] <= model['steps_ahead'] else H @ to_v)
+            for sl, H in zip(slices, H_trials)]
+
+
+def havok_predict(model, X, trials=None, reseed=None):
+    """Predict X with a fitted havok_dmd model, trial by trial (the package's DMD.predict).
+
+    Within each trial the first delay window (span + steps_ahead rows) is copied from the data;
+    every later embedded state is the operator applied to the state steps_ahead bins earlier --
+    the true state when t % reseed == 0, the model's own prediction otherwise.  reseed=1 is the
+    one-step-ahead prediction; None (default) never reseeds, i.e. each trial's autonomous
+    rollout from its first window (the generative check of the paper's Fig. 4d,i).  The
+    operator is iterated in the whitened coordinates, which is identical to iterating the full
+    U S A S^-1 U' embedded-space operator.  Trials too short to embed are NaN.  Returns an
+    array shaped like X (a diverging rollout may hold inf).
+    """
+    X = np.asarray(X, dtype=float)
+    n, s = X.shape[1], model['steps_ahead']
+    start = (model['n_delays'] - 1) * model['delay'] + s
+    to_x = (model['S'][:, None] * model['U'].T)[:, :n]   # whitened -> current sample (lag 0)
+    A_t = model['A'].T                                   # row form: v_{t+s} = v_t A'
+    out = np.full_like(X, np.nan)
+    with np.errstate(over='ignore', invalid='ignore'):
+        for (a, b), V in _whitened_trials(model, X, trials):
+            if V is None:
+                continue
+            P = V.copy()
+            for t in range(s, V.shape[0]):
+                P[t] = (V[t - s] if reseed and t % reseed == 0 else P[t - s]) @ A_t
+            out[a:b] = np.vstack([X[a:a + start], P[s:] @ to_x])
+    return out
+
+
+def dmd_residuals(model, X, trials=None):
+    """ResDMD residual of every eigenpair of a havok_dmd operator on X (Colbrook et al. 2023).
+
+    With the within-trial whitened pairs (Xw, Yw) = (v_t, v_{t+s}) and each eigenpair (l, g) of
+    A' (row convention Yw ~ Xw A'), the residual is ||Yw g - l Xw g||^2 / ||Xw g||^2 -- how far
+    the mode is from evolving linearly on these data (the paper's Eq. 45; DSA.resdmd).  Returns
+    (eigenvalues, residuals); the mean residual rises steeply once noise enters the operator.
+    """
+    s = model['steps_ahead']
+    pairs = [(V[:-s], V[s:]) for _, V in _whitened_trials(model, np.asarray(X, float), trials)
+             if V is not None]
+    if not pairs:                                  # no trial long enough on these data
+        lam = np.linalg.eigvals(model['A'])
+        return lam, np.full(lam.size, np.nan)
+    Xw, Yw = np.vstack([p[0] for p in pairs]), np.vstack([p[1] for p in pairs])
+    XtX, XtY, YtY = Xw.T @ Xw, Xw.T @ Yw, Yw.T @ Yw
+    lam, G = np.linalg.eig(model['A'].T)
+    res = np.empty(lam.size)
+    for i, (l, g) in enumerate(zip(lam, G.T)):
+        num = g.conj() @ (YtY - np.conj(l) * XtY - l * XtY.T + abs(l) ** 2 * XtX) @ g
+        res[i] = abs(num / (g.conj() @ XtX @ g))
+    return lam, res
+
+
+def dmd_fit_stats(model, X, trials=None, reseed=DMD_RESEED):
+    """Predictivity of a fitted havok_dmd model on X: the DSA tuning metrics (lower = better).
+
+    X is predicted with havok_predict(reseed) and only the rows the model actually predicted
+    are scored (the copied initial windows are left out, so a longer embedding is not rewarded
+    for copying more data): 'aic' -- log(mean squared error) + 2 (rank^2 + 1) / N, the
+    normalized Akaike criterion (paper Eq. 43, DSA.stats.aic); 'mase' -- mean absolute error
+    over that of the within-trial persistence baseline x_t -> x_{t+1} (Eq. 44); 'residual' --
+    the mean ResDMD residual (dmd_residuals).  A diverging prediction scores inf.
+    """
+    X = np.asarray(X, dtype=float)
+    start = (model['n_delays'] - 1) * model['delay'] + model['steps_ahead']
+    slices = _trial_slices(X.shape[0], trials) if trials else [(0, X.shape[0])]
+    rows = np.concatenate([np.arange(a + start, b) for a, b in slices] + [np.zeros(0, int)])
+    steps = np.concatenate([np.arange(a + 1, b) for a, b in slices] + [np.zeros(0, int)])
+    err = havok_predict(model, X, trials, reseed=reseed)[rows] - X[rows]
+    with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+        if err.size and np.all(np.isfinite(err)):
+            aic = np.log(np.sum(err ** 2) / err.size) + 2 * (model['rank'] ** 2 + 1) / err.size
+            mase = np.mean(np.abs(err)) / np.mean(np.abs(X[steps] - X[steps - 1]))
+        else:
+            aic = mase = np.inf
+    return {'aic': float(aic), 'mase': float(mase),
+            'residual': float(np.mean(dmd_residuals(model, X, trials)[1]))}
+
+
+def sweep_havok_dmd(X, n_delays_values, rank_values, trials=None, delay=1, steps_ahead=1,
+                    lamb=1e-8, train_frac=0.8, reseed=DMD_RESEED, residual_tol=RESIDUAL_TOL):
+    """Tune the embedding (n_delays) and rank on held-out trials, as the paper does (SI F.3).
+
+    The first train_frac of the trials (of the rows, for a single trial) fit a havok_dmd per
+    (n_delays, rank) and the rest are scored with dmd_fit_stats; a rank above the embedded
+    dimension (n_delays * channels) is skipped, as in the DSA sweeps.  The paper picks the
+    hyperparameters at the minima of both the AIC and the ResDMD tuning curves: the AIC keeps
+    improving as modes are added even after they are noise, and the mean residual is what jumps
+    when noise enters the operator.  So combinations whose mean residual exceeds residual_tol x
+    the grid's smallest are excluded, then the AIC minimum is taken.  Returns a dict:
+    'n_delays', 'ranks', the (n_delays x ranks) grids 'aic', 'mase', 'residual' (NaN where
+    skipped / failed), and 'selected' = the chosen (n_delays, rank).
+    """
+    X = np.asarray(X, dtype=float)
+    lengths = list(trials) if trials else [X.shape[0]]
+    if len(lengths) > 1:
+        n_train = int(np.clip(int(train_frac * len(lengths)), 1, len(lengths) - 1))
+        cut = int(sum(lengths[:n_train]))
+        train_trials, test_trials = lengths[:n_train], lengths[n_train:]
+    else:
+        cut, train_trials, test_trials = int(train_frac * X.shape[0]), None, None
+    shape = (len(n_delays_values), len(rank_values))
+    grids = {k: np.full(shape, np.nan) for k in ('aic', 'mase', 'residual')}
+    for i, d in enumerate(n_delays_values):
+        try:
+            svd = _havok_svd(X[:cut], d, delay, train_trials, steps_ahead)
+        except ValueError as e:
+            warnings.warn('DMD sweep n_delays={} skipped: {}'.format(d, e), stacklevel=2)
+            continue
+        for j, r in enumerate(rank_values):
+            if r > d * X.shape[1]:
+                continue
+            model = _havok_model(svd, r, lamb, d, delay, steps_ahead)
+            for k, v in dmd_fit_stats(model, X[cut:], test_trials, reseed).items():
+                grids[k][i, j] = v
+    aic = np.where(np.isfinite(grids['aic']), grids['aic'], np.nan)
+    if np.all(np.isnan(aic)):
+        raise ValueError('No (n_delays, rank) combination could be fit and scored.')
+    residual = grids['residual']
+    if np.any(np.isfinite(residual)):
+        noisy = np.isfinite(residual) & (residual > residual_tol * np.nanmin(residual))
+        if not np.all(noisy | np.isnan(aic)):
+            aic[noisy] = np.nan
+    i, j = np.unravel_index(np.nanargmin(aic), shape)
+    return {'n_delays': [int(d) for d in n_delays_values], 'ranks': [int(r) for r in rank_values],
+            **grids, 'selected': (int(n_delays_values[i]), int(rank_values[j]))}
+
+
+def wasserstein_eig_distance(A1, A2):
+    """2-Wasserstein distance between two operators' eigenvalue spectra (the default DSA metric).
+
+    Each operator's eigenvalues are points in the complex plane with uniform mass; the smaller
+    set is zero-padded to the larger's size (as in the DSA package), so the optimal transport
+    plan is a permutation and the distance is sqrt(min over permutations of the mean
+    |l_i - m_perm(i)|^2), solved exactly with the Hungarian algorithm (equivalent to the
+    package's POT emd2).  Eigenvalues are invariant to any invertible change of basis, so it
+    compares the systems' timescales and frequencies: a metric for normal operators, a
+    pseudometric otherwise (paper Eq. 46).
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    l1, l2 = np.linalg.eigvals(A1), np.linalg.eigvals(A2)
+    n = max(l1.size, l2.size)
+    l1, l2 = np.pad(l1, (0, n - l1.size)), np.pad(l2, (0, n - l2.size))
+    cost = np.abs(l1[:, None] - l2[None, :]) ** 2
+    rows, cols = linear_sum_assignment(cost)
+    return float(np.sqrt(cost[rows, cols].mean()))
+
+
+def procrustes_vector_field_distance(A1, A2, score='angular', n_restarts=5, n_iter=200, lr=0.05,
+                                     seed=None):
+    """Procrustes Analysis over Vector Fields (PAVF; Ostrow et al. 2023) between two operators.
+
+    As in the DSA package, both operators are zero-padded to a common size and scaled to unit
+    Frobenius norm, then ||A1 - C A2 C'||_F is minimized over the orthogonal group O(k) by
+    projected gradient descent (retracting to the nearest orthogonal matrix each step) from the
+    identity, a reflection (the other connected component of O(k), which the package reaches
+    by permuting two coordinates) and random starts.  score='angular' (the package default)
+    returns arccos(<A1, C A2 C'>) in [0, pi]; 'euclidean' the residual norm, in [0, 2].  Unlike
+    the eigenvalue metric it also sees non-normal (transient) structure (SI F.4.5).  Returns
+    (distance, C_best).
+    """
+    k = max(np.shape(A1)[0], np.shape(A2)[0])
+    A1, A2 = [np.pad(np.asarray(A, dtype=float), ((0, k - len(A)), (0, k - len(A))))
+              for A in (A1, A2)]
+    A1, A2 = A1 / (np.linalg.norm(A1) or 1.0), A2 / (np.linalg.norm(A2) or 1.0)
     rng = np.random.RandomState(seed)
-    scale = 0.5 * (np.linalg.norm(A1) + np.linalg.norm(A2)) or 1.0
+    reflection = np.diag([-1.0] + [1.0] * (k - 1))
 
     best_f, best_C = np.inf, np.eye(k)
-    for r in range(max(1, n_restarts)):
-        C = np.eye(k) if r == 0 else _nearest_orthogonal(rng.standard_normal((k, k)))
+    for r in range(max(2, n_restarts)):
+        C = (np.eye(k) if r == 0 else reflection if r == 1
+             else _nearest_orthogonal(rng.standard_normal((k, k))))
         for _ in range(n_iter):
-            R = A1 @ C - C @ A2
-            grad = A1.T @ R - R @ A2.T          # d/dC ||A1 C - C A2||_F^2
-            C = _nearest_orthogonal(C - lr * grad)
+            R = A1 @ C - C @ A2                 # ||A1 C - C A2|| = ||A1 - C A2 C'|| (C orthogonal)
+            C = _nearest_orthogonal(C - lr * (A1.T @ R - R @ A2.T))
         f = np.linalg.norm(A1 @ C - C @ A2)
         if f < best_f:
             best_f, best_C = f, C
-    return float(best_f / scale), best_C
+    if score == 'angular':
+        return float(np.arccos(np.clip(np.trace(A1.T @ best_C @ A2 @ best_C.T), -1, 1))), best_C
+    return float(best_f), best_C
 
 
 def _nearest_orthogonal(M):
@@ -536,76 +723,48 @@ def _nearest_orthogonal(M):
     return U @ Vt
 
 
-def dsa_distance(X, Y, n_delays=10, delay=1, rank=10, use_package='auto',
-                 use_pydmd='auto', n_restarts=5, seed=None):
+def nonnormality(A):
+    """Commutator non-normality ||A'A - AA'||_F / ||A||_F^2 (paper Eq. 58; DSA.stats).
+
+    ~0 for a normal operator, where the eigenvalue (Wasserstein) metric is a sufficient summary
+    and PAVF reduces to it; larger values flag transient structure only PAVF sees (SI F.4.5).
+    """
+    A = np.asarray(A, dtype=float)
+    norm = np.linalg.norm(A) ** 2
+    return float(np.linalg.norm(A.T @ A - A @ A.T) / norm) if norm > 0 else 0.0
+
+
+def operator_distance(A1, A2, metric='wasserstein', n_restarts=5, seed=None):
+    """DSA distance between two fitted operators with the given metric (DSA_METRICS)."""
+    if metric == 'wasserstein':
+        return wasserstein_eig_distance(A1, A2)
+    if metric == 'pavf':
+        return procrustes_vector_field_distance(A1, A2, n_restarts=n_restarts, seed=seed)[0]
+    raise ValueError('Unknown DSA metric {!r}; expected one of {}.'.format(metric, DSA_METRICS))
+
+
+def dsa_distance(X, Y, n_delays=10, delay=1, rank=10, trials=None, steps_ahead=1, lamb=1e-8,
+                 metric='wasserstein', n_restarts=5, seed=None):
     """Dynamical Similarity Analysis distance between two systems' delay-embedded dynamics.
 
-    Pipeline (explicit fallback): delay-embed X and Y (delay_embed), fit a reduced linear
-    HAVOK/DMD operator to each (dmd_operator at `rank`), and compare the two operators up to
-    an orthogonal change of basis (procrustes_vector_field_distance).  Lower distance = more
-    similar dynamics; unlike RRR / CCA it does not require X and Y to be sampled on the same
-    clock, only to have comparable dynamics.
-
-    `use_package`: 'auto' (default) uses the ``DSA`` package when importable and falls back
-    to the explicit pipeline otherwise; True requires ``DSA`` (raises a clear ImportError
-    naming the pip install if missing); False forces the explicit pipeline.  Returns a dict:
-      'distance', 'A_x', 'A_y' (the fitted operators, for inspection), 'rank_used',
-      'n_delays', 'delay', 'backend' ('dsa_package' or 'explicit').
+    Fits a within-trial HAVOK DMD operator to each system (havok_dmd; `trials` = per-trial row
+    counts shared by X and Y) and compares the operators (operator_distance): by default the
+    2-Wasserstein distance between their eigenvalues (Ostrow et al. 2026), or PAVF
+    (metric='pavf', Ostrow et al. 2023).  Lower distance = more similar dynamics; X and Y need
+    comparable dynamics, not a shared state space.  n_delays / rank are one value for both
+    systems or an (x, y) pair (the paper tunes them per system).  Returns a dict: 'distance',
+    'metric', 'model_x', 'model_y' (the havok_dmd fits).
     """
-    X, Y = np.asarray(X, dtype=float), np.asarray(Y, dtype=float)
-
-    if use_package in ('auto', True):
-        dsa_mod = _import_dsa()
-        if dsa_mod is None and use_package is True:
-            raise ImportError(
-                "The 'DSA' package is required for use_package=True but is not importable. "
-                "Install it with `pip install DSA` (https://github.com/mitchellostrow/DSA), "
-                "or pass use_package=False to use the explicit fallback implementation.")
-        if dsa_mod is not None:
-            try:
-                return _dsa_via_package(dsa_mod, X, Y, n_delays, delay, rank)
-            except Exception as e:  # noqa: BLE001
-                if use_package is True:
-                    raise
-                warnings.warn('DSA package call failed ({}); using the explicit fallback. Pass '
-                              'use_package=False to silence this.'.format(e), stacklevel=2)
-
-    Ex, Ey = delay_embed(X, n_delays, delay), delay_embed(Y, n_delays, delay)
-    eff_rank = int(min(rank, Ex.shape[1], Ey.shape[1], Ex.shape[0] - 1, Ey.shape[0] - 1))
-    if eff_rank < 1:
-        raise ValueError('DSA rank collapses to {} (n_delays={}, delay={}, T too small); '
-                         'reduce n_delays / delay or provide more data.'.format(
-                             eff_rank, n_delays, delay))
-    A_x, _ = dmd_operator(Ex, rank=eff_rank, use_pydmd=use_pydmd)
-    A_y, _ = dmd_operator(Ey, rank=eff_rank, use_pydmd=use_pydmd)
-    dist, _ = procrustes_vector_field_distance(A_x, A_y, n_restarts=n_restarts, seed=seed)
-    return {'distance': float(dist), 'A_x': A_x, 'A_y': A_y, 'rank_used': eff_rank,
-            'n_delays': int(n_delays), 'delay': int(delay), 'backend': 'explicit'}
+    (dx, dy), (rx, ry) = _pair(n_delays), _pair(rank)
+    model_x = havok_dmd(X, dx, delay, rx, trials, steps_ahead, lamb)
+    model_y = havok_dmd(Y, dy, delay, ry, trials, steps_ahead, lamb)
+    return {'distance': operator_distance(model_x['A'], model_y['A'], metric, n_restarts, seed),
+            'metric': metric, 'model_x': model_x, 'model_y': model_y}
 
 
-def _import_dsa():
-    """Return the imported ``DSA`` module, or None when it is not installed."""
-    try:
-        import DSA  # noqa: F401
-        return DSA
-    except Exception:  # noqa: BLE001 - any import failure -> use the fallback
-        return None
-
-
-def _dsa_via_package(dsa_mod, X, Y, n_delays, delay, rank):
-    """Compute the DSA distance through the installed ``DSA`` package (Ostrow et al.).
-
-    fit_score() returns either a scalar distance or a pairwise distance matrix; for the
-    2-system case the cross-distance is the off-diagonal entry (the diagonal is 0), so a
-    2-D result is read at [0, -1] rather than [0, 0].
-    """
-    dsa = dsa_mod.DSA(X, Y, n_delays=n_delays, delay=delay, rank=rank)
-    score = np.asarray(dsa.fit_score(), dtype=float)
-    dist = float(score[0, -1]) if score.ndim >= 2 else float(score.ravel()[0])
-    A_x = np.asarray(getattr(dsa, 'dmd1', np.nan))
-    A_y = np.asarray(getattr(dsa, 'dmd2', np.nan))
-    return {'distance': dist, 'A_x': A_x, 'A_y': A_y, 'rank_used': int(rank),
-            'n_delays': int(n_delays), 'delay': int(delay), 'backend': 'dsa_package'}
+def _pair(value):
+    """(x, y) from one value shared by both systems or an explicit (x, y) pair."""
+    return tuple(value) if isinstance(value, (list, tuple)) else (value, value)
 
 
 # --------------------------------------------------------------------------------------
