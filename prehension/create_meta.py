@@ -148,9 +148,9 @@ def import_logs(dirname, mstruct):
         ws('Pressure sensor log for this session does not exist.')
         # raise ValueError('Pressure sensor log for this session does not exist.')
 
-    # If neither cam or ps log fail
+    # If neither cam or ps log exist (behavior-only sessions), use the protocol log alone
     if no_cam_log and no_ps_log:
-        raise ValueError("Must have camera log or ps log")
+        ws('Neither camera nor pressure sensor logs exist, using the protocol log only.')
 
     # import general sync data
     sy_column_names, sy_data = io.import_csv(mstruct['auto_log'][0])
@@ -207,7 +207,8 @@ def reorder_to_common_trials(sy_column_names, sy_data, sy_ja_column_names, sy_ja
     duplicates and multi-run sessions.
 
     If the camera log is empty, the common set is (protocol AND pressure); if the pressure log is
-    empty, the common set is (protocol AND camera).
+    empty, the common set is (protocol AND camera). If both are empty, the common set is the
+    protocol log alone.
 
     Returns:
         tuple: ``(common_trials, common_dup_index, sy_data, sy_ja_data, sy_ps_data)`` where the

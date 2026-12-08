@@ -1,7 +1,7 @@
 #!python3
 # -*- coding: utf-8 -*-
 """
-Train Jarvis. UNTESTED
+Train Jarvis (see prehension.kinematics.train_jarvis for options).
 
 Copyright (C) 2024 Caleb Raman, Rashi Bhatt
 https://github.com/SobinovLab/prehension
@@ -42,7 +42,7 @@ def tuple_list(s):
     try:
         tuples = []
         for pair in s.split(','):
-            values = pair.split(':')
+            values = pair.rsplit(':', 1)  # project paths may contain drive letters
             if len(values) != 2:
                 raise argparse.ArgumentTypeError("Tuples must be in the format (x:y)")
             tuples.append((str(values[0]), str(values[1])))
@@ -59,6 +59,12 @@ if __name__ == "__main__":
     parser.add_argument('--epochs', default=50, type=int, required=False,
                         help="Num epochs for training")
     parser.add_argument('--verbose', action='store_true')
+    parser.add_argument('--parallel', action='store_true',
+                        help='Train combos in parallel processes (on one GPU).')
+    parser.add_argument('--local_copy', type=str, default=None,
+                        help='Train on copies of the projects in this local directory.')
+    parser.add_argument('--dataset_root', type=str, default=None,
+                        help='Re-point DATASET_2D/3D of the copied projects to this root.')
     # parser.add_argument(
     #     '--bodyparts',
     #     type=list, default=[],
@@ -68,7 +74,8 @@ if __name__ == "__main__":
     args = parser.parse_args(args=argv)
 
     start_time = time.time()
-    train_jarvis(args.combos, args.epochs, args.verbose)
+    train_jarvis(args.combos, args.epochs, args.verbose, parallel=args.parallel,
+                 local_copy=args.local_copy, dataset_root=args.dataset_root)
 
     print('Program took {}.'.format(
         datetime.timedelta(seconds=time.time() - start_time)))

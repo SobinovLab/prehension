@@ -47,7 +47,8 @@ if __name__ == "__main__":
     parser.add_argument(
         '--jarvis_proj',
         type=str, default=current_preset['jarvis_config_path'],
-        help='Jarvis project to use.')
+        help='Jarvis project(s) to use; several comma-separated projects are merged (first'
+        ' wins for duplicated keypoints), e.g. Hand_Only,Arm_Only.')
     parser.add_argument(
         '--threshold',
         type=float, default=0.4,
@@ -60,6 +61,49 @@ if __name__ == "__main__":
         '--dont_transform',
         action='store_true',
         help='Do not transform JARVIS files into our format and create IK files.')
+    parser.add_argument(
+        '--calibration_dir',
+        type=str, default=None,
+        help='Directory with calib_cam<serial>.yaml to use instead of the session calibration.')
+    parser.add_argument(
+        '--output_server',
+        type=str, default=None,
+        help='Write all outputs to <output_server>/<session> instead of the processed server.')
+    parser.add_argument(
+        '--sync',
+        type=str, default='timestamps', choices=['timestamps', 'none'],
+        help='Temporal alignment of cameras (timestamps: per-trial camera csvs + trial logs).')
+    parser.add_argument(
+        '--dont_save_2d',
+        action='store_true',
+        help='Do not save per-camera 2D keypoints from the HybridNet heatmaps.')
+    parser.add_argument(
+        '--frame_range',
+        type=int, nargs=2, default=None,
+        help='Only predict this range of (aligned) frames [start, end).')
+    parser.add_argument(
+        '--rotation',
+        type=str, default='none', choices=['none', 'ncams'],
+        help='Rotation from the calibration world frame to OpenSim for the trc ("ncams" for'
+        ' calibrations in the NCams board convention, as in triangulate.py).')
+    parser.add_argument(
+        '--missing_cameras',
+        type=str, default='error', choices=['error', 'blank'],
+        help='Cameras without a calibration: error out, or feed black images.')
+    parser.add_argument(
+        '--fps',
+        type=float, default=None,
+        help='Frame rate for the trc if the session meta structure has none.')
+    parser.add_argument(
+        '--triangulate_2d',
+        action='store_true',
+        help='Build 3D markers by robust triangulation of the per-camera 2D heatmap peaks'
+        ' instead of the HybridNet 3D output (better on sessions the model was not trained on).')
+    parser.add_argument(
+        '--mirror',
+        action='store_true',
+        help='Flip images and use mirrored cameras, e.g. to run left-hand networks on right-hand'
+        ' data. Outputs are in the real (unmirrored) world frame.')
 
     args = parser.parse_args(args=argv)
     start_time = time.time()
@@ -67,7 +111,11 @@ if __name__ == "__main__":
     predict_points_jarvis(
         args.server, args.processed_server, args.sessions, args.temp, args.trials,
         args.jarvis_proj, args.threshold, args.overwrite, args.processes,
-        not args.dont_predict, not args.dont_transform, args.make_videos)
+        not args.dont_predict, not args.dont_transform, args.make_videos,
+        calibration_dir=args.calibration_dir, output_server=args.output_server,
+        sync=args.sync, save_2d=not args.dont_save_2d, frame_range=args.frame_range,
+        rotation=args.rotation, missing_cameras=args.missing_cameras, fps=args.fps,
+        mirror=args.mirror, triangulate_2d=args.triangulate_2d)
 
     print('Program took {}.'.format(
         datetime.timedelta(seconds=time.time() - start_time)))
