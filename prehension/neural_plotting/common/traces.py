@@ -291,7 +291,23 @@ def plot_classification_time(bin_centers, groups, theoretical_chance, shuffle_pe
     with the group label.  Saves <name>.png into save_dir and returns the figure.
     """
     fig, ax = plt.subplots(figsize=(9, 6))
+    draw_classification_time(ax, bin_centers, groups, theoretical_chance, shuffle_percentile)
+    ax.set_xlabel('Time, s')
+    ax.set_ylabel('Classification accuracy')
+    ax.set_title('Cross-validated LDA classification of {} through time, aligned to {}'.format(
+        group_column, align_key))
+    ax.legend(loc='best', fontsize=8)
+    fig.tight_layout()
 
+    _save(fig, save_dir, figure_filename(name))
+    return fig
+
+
+def draw_classification_time(ax, bin_centers, groups, theoretical_chance, shuffle_percentile):
+    """Draw plot_classification_time's session, pooled and chance lines into `ax`.
+
+    Labels the legend entries but leaves the axis labels, title and legend to the caller.
+    """
     def _finite(v):
         return v is not None and np.isfinite(v)
 
@@ -327,13 +343,4 @@ def plot_classification_time(bin_centers, groups, theoretical_chance, shuffle_pe
                    label='theoretical chance ({:.2f})'.format(theoretical_chance))
 
     ax.axvline(0.0, color='k', linewidth=0.8, linestyle=':')
-    ax.set_xlabel('Time, s')
-    ax.set_ylabel('Classification accuracy')
     ax.set_ylim(0.0, 1.0)
-    ax.set_title('Cross-validated LDA classification of {} through time, aligned to {}'.format(
-        group_column, align_key))
-    ax.legend(loc='best', fontsize=8)
-    fig.tight_layout()
-
-    _save(fig, save_dir, figure_filename(name))
-    return fig

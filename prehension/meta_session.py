@@ -412,8 +412,6 @@ def import_all_meta(raw_dir, proc_dir):
     if not os.path.isdir(proc_dir):
         raise ValueError(f'Processed directory {proc_dir} does not exist.')
 
-    assert 'ProcessedData' in proc_dir, 'ProcessedData directory not found in {}'.format(proc_dir)
-
     meta_structure_path = os.path.join(proc_dir, 'meta_structure.json')
     meta_dof_path = os.path.join(proc_dir, 'meta_dof.csv')
     meta_object_path = os.path.join(proc_dir, 'meta_object.csv')

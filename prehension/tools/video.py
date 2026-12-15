@@ -23,6 +23,7 @@ import os
 import copy
 import shutil
 import itertools
+from pathlib import Path
 import warnings
 
 import numpy as np
@@ -35,6 +36,56 @@ from .. import meta_session
 from ..tools import logs
 from ..tools import filesystem
 from ..tools.logs import rs, ws
+
+
+def force_reference_cameras(hand):
+    """Left and right pressure-sensor views used for manual force labeling."""
+    if hand == 'right':
+        return 'cam19340298', 'cam19194005'
+    return 'cam19194005', 'cam19340396'
+
+
+def synchronized_frame_grid(trial, keys, videos, camera_logs):
+    """Map real frames in both views onto a common timeline in seconds since TTL."""
+    from ..kinematics import camera_sync
+
+    counts = [int(video.get(cv2.CAP_PROP_FRAME_COUNT)) for video in videos]
+    if min(counts) < 1:
+        raise ValueError('Missing or empty video')
+    paths = {key: trial.videos_logs[key] for key in keys}
+    trial_logs = {}
+    for path in paths.values():
+        name = Path(path).stem
+        if name in camera_logs:
+            matches = camera_logs[name][camera_logs[name][:, 0] == trial.trial_number]
+            trial_logs[name] = matches[trial.dup_index:trial.dup_index + 1]
+    if all(Path(p).is_file() and len(trial_logs.get(Path(p).stem, [])) for p in paths.values()):
+        alignment = camera_sync.trial_alignment(paths, trial_logs, trial.trial_number, ref=keys[0])
+        common = []
+        for key, count in zip(keys, counts):
+            view = alignment[key]
+            common.append(np.flatnonzero(view['valid'][:count]) + view['shift'])
+        frames = np.intersect1d(*common)
+        ref = alignment[keys[0]]
+        # t0_ms is relative to the camera PC's sync message; the protocol logs TTL -> sync.
+        start = float(trial.sync_period_length) + ref['t0_ms'] / 1000
+        fps = camera_sync.estimate_fps(alignment)
+        if fps is None:
+            raise ValueError('Cannot determine the frame rate from the camera logs')
+        times = start + frames / fps
+        indices = [frames - alignment[key]['shift'] for key in keys]
+    else:
+        # Legacy rig: same-trigger, frame-index convention used by manually_label_forces.
+        fps = [video.get(cv2.CAP_PROP_FPS) for video in videos]
+        if min(fps) <= 0 or not np.isclose(*fps):
+            raise ValueError('Missing camera timing logs and incompatible video rates')
+        logs.ws('Trial {}: missing camera timing logs; aligning by video frame index.'.format(trial.trial_name))
+        frames = np.arange(min(counts))
+        indices = [frames, frames]
+        times = float(trial.ttl_to_ja_start) + (frames + 1) / fps[0]
+    if not len(times) or not np.all(np.isfinite(times)):
+        raise ValueError('No common frames with valid TTL-relative times')
+    return times, indices
 
 
 def new_make_video(frame_filenames, filename_ou, rate):

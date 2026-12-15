@@ -335,6 +335,17 @@ def pool_neurons(server, processed_server, sessions, align_key=ALIGN_TIMEPOINT,
     return entries, bin_centers, max_force
 
 
+def sqrt_causal_rate(counts, bin_width, kernel, offset=0.0, history=0):
+    """Square-rooted, causally smoothed firing rate of one trial's binned spike counts.
+
+    The counts are turned into a rate (Hz) and filtered with the causal `kernel`; the first
+    `history` bins (filter warm-up only) are dropped, `offset` (Hz, e.g. drift_offset) is
+    subtracted, and the rate is clipped at 0 before the square root.
+    """
+    rate = filters.apply_causal_filter(np.asarray(counts) / bin_width, kernel)[history:]
+    return np.sqrt(np.clip(rate - offset, 0.0, None))
+
+
 def pool_trials(server, processed_server, sessions, align_key=ALIGN_TIMEPOINT,
                 group_column=GROUP_COLUMN, before=BEFORE, after=AFTER, bin_width=BIN_WIDTH,
                 causal_sigma=CAUSAL_SIGMA, avg_window=None, only_good=False,
@@ -357,10 +368,11 @@ def pool_trials(server, processed_server, sessions, align_key=ALIGN_TIMEPOINT,
     {'session': str, 'X': (n_trials, n_neurons, n_time) sqrt-rate activity,
     'labels': (n_trials,) condition per trial, 'neuron_labels': [unit id, ...]}; with
     with_depths each entry also carries 'depths': (n_neurons,) unit depth along the probe
-    (um, NaN where the NWB has none).  Sessions lacking neural data / meta / a matching pulse count / active neurons /
-    a valid alignment timepoint are skipped with a warning.  With use_threshold_crossings
-    the threshold-crossing product is read instead of the sorted neural.nwb (also used
-    automatically, with a warning, when the sorted file is missing).
+    (um, NaN where the NWB has none).  Sessions lacking neural data / meta / a matching
+    pulse count / active neurons / a valid alignment timepoint are skipped with a warning.
+    With use_threshold_crossings the threshold-crossing product is read instead of the
+    sorted neural.nwb (also used automatically, with a warning, when the sorted file is
+    missing).
     """
     found = ([s for s in sessions if os.path.isdir(os.path.join(server, s))]
              if sessions else meta_session.find_session_dirs(server))
@@ -369,7 +381,6 @@ def pool_trials(server, processed_server, sessions, align_key=ALIGN_TIMEPOINT,
     bins = np.arange(-before - bin_width / 2, after + bin_width / 2, bin_width)
     bin_centers = bins[:-1] + bin_width / 2
     numbins = len(bin_centers)
-    freq = 1.0 / bin_width
     duration = float(before + after)
     kernel = filters.causal_halfgaussian_kernel(causal_sigma, bin_width)
     win_bins = max(1, int(round(avg_window / bin_width))) if avg_window else None
@@ -403,9 +414,8 @@ def pool_trials(server, processed_server, sessions, align_key=ALIGN_TIMEPOINT,
                 s = s[(s > tp - before) & (s < tp + after)] - tp
                 counts, _ = np.histogram(s, bins=bins)
                 mean_rate[j] += len(s) / duration
-                rate = filters.apply_causal_filter(counts * freq, kernel)
-                rate = rate - drift_offset(slopes, t_ref, sel, trial.ttl_start)
-                activity[i_t, j, :] = np.sqrt(np.clip(rate, 0.0, None))
+                activity[i_t, j, :] = sqrt_causal_rate(
+                    counts, bin_width, kernel, drift_offset(slopes, t_ref, sel, trial.ttl_start))
         mean_rate /= max(n_trials, 1)
 
         if win_bins:
