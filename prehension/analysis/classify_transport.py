@@ -12,7 +12,9 @@ with that event.  The ball weight and/or texture is then classified per session 
 condition-matched pseudo-population pooled across sessions (classify_sessions_data of
 figure_classification_time), and every panel is drawn like figure_classification_time:
 sessions thin grey, the pooled pseudo-population thick black, shuffle chance dashed and the
-theoretical chance solid green.
+theoretical chance solid green.  For every alignment and property, a second figure shows
+each session's and the pooled cross-validated confusion matrix (tools.decoding
+cv_lda_confusion) at its peak-accuracy time bin.
 
 Copyright (C) 2026 Anton Sobinov
 https://github.com/SobinovLab/prehension
@@ -30,6 +32,7 @@ GNU General Public License for more details.
 You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
+import itertools
 import os
 
 import matplotlib.pyplot as plt
@@ -43,7 +46,7 @@ from ..neural_plotting.common.pooling import CAUSAL_SIGMA, sqrt_causal_rate
 from ..neural_plotting.common.traces import draw_classification_time, resolve_pooled_save_dir
 from ..neural_processing.common.population import MIN_RATE_HZ
 from ..neural_processing.common.spikes import BIN_WIDTH, fit_session_drift, drift_offset
-from ..tools import filters, io, plotting, transport
+from ..tools import decoding, filters, io, plotting, transport
 from ..tools.cmd_args import sessions_name_stub
 from ..tools.logs import rs, ws
 from ..tools.transport_neural import event_windows, load_transport_session
@@ -106,6 +109,59 @@ def _session_entry(session, X, rows, feature, n_folds):
     return None
 
 
+def _peak_confusions(sessions_data, result, times, order, n_folds, seed):
+    """Cross-validated confusion matrix at each dataset's peak-accuracy time bin.
+
+    `result` is classify_sessions_data's output for `sessions_data`.  Returns
+    [(dataset, peak time, peak accuracy, classes, matrix)] for every session and the pooled
+    pseudo-population, with the classes ordered as in `order`.
+    """
+    datasets = [(sd['session'], sd['X'], sd['labels'], r['accuracy'])
+                for sd, r in zip(sessions_data, result['per_session_results'])]
+    pooled = result['pooled_result']
+    if pooled is not None:
+        datasets.append(('pooled', pooled['X'], pooled['labels'], pooled['accuracy']))
+    confusions = []
+    for dataset, X, labels, accuracy in datasets:
+        if not np.isfinite(accuracy).any():
+            continue
+        peak = int(np.nanargmax(accuracy))
+        classes, matrix = decoding.cv_lda_confusion(X[:, :, peak], labels, n_folds, seed)
+        if matrix is None:
+            continue
+        idx = [list(classes).index(c) for c in order if c in classes]
+        confusions.append((dataset, times[peak], accuracy[peak], classes[idx],
+                           matrix[np.ix_(idx, idx)]))
+    return confusions
+
+
+def _plot_confusions(confusions, title):
+    """One white-to-black confusion matrix subplot per dataset; returns the figure."""
+    ncols = min(len(confusions), 4)
+    nrows = int(np.ceil(len(confusions) / ncols))
+    fig, axes = plt.subplots(nrows, ncols, squeeze=False,
+                             figsize=(3.2 * ncols + 1, 3.2 * nrows + .6))
+    for ax in axes.flat[len(confusions):]:
+        ax.set_axis_off()
+    for ax, (dataset, time, accuracy, classes, matrix) in zip(axes.flat, confusions):
+        image = ax.imshow(matrix, cmap='Greys', vmin=0., vmax=1.)
+        for (i, j), value in np.ndenumerate(matrix):
+            ax.text(j, i, '{:.2f}'.format(value), ha='center', va='center', fontsize=8,
+                    color='w' if value > .5 else 'k')
+        ticks = np.arange(len(classes))
+        ax.set_xticks(ticks)
+        ax.set_xticklabels(classes, fontsize=8)
+        ax.set_yticks(ticks)
+        ax.set_yticklabels(classes, fontsize=8)
+        ax.set_xlabel('Predicted')
+        ax.set_ylabel('True')
+        ax.set_title('{}\npeak {:.2f} at {:.2f} s'.format(dataset, accuracy, time), fontsize=9)
+    fig.suptitle(title)
+    fig.tight_layout(rect=(0, 0, 1, .95))
+    fig.colorbar(image, ax=axes.ravel().tolist(), shrink=.8, label='Fraction of true class')
+    return fig
+
+
 def classify_transport(server, processed_server, sessions=None, units=None, before=1.,
                        after=1., n_folds=5, processes=1, seed=None, min_hz=MIN_RATE_HZ,
                        group=None, show=False, causal_sigma=CAUSAL_SIGMA, avg_window=None,
@@ -126,7 +182,8 @@ def classify_transport(server, processed_server, sessions=None, units=None, befo
         drift_correct {bool} --- Subtract each unit's linear session drift (default False).
 
     Saves PNG, PDF and CSV into <processed_server>/pooled_figures/classify_transport, named
-    after the sessions (sessions_name_stub), and returns the path of the PNG.
+    after the sessions (sessions_name_stub), plus one '<name>_confusion_<event>_<feature>'
+    figure per panel and '<name>_confusion.csv'.  Returns the path of the accuracy PNG.
     """
     if isinstance(align, str):
         align = (align,)
@@ -145,6 +202,11 @@ def classify_transport(server, processed_server, sessions=None, units=None, befo
     features = tuple(transport.BALL) if group is None else (group,)
     kernel = filters.causal_halfgaussian_kernel(causal_sigma, BIN_WIDTH)
     name = 'transport_classification_' + sessions_name_stub(sessions or [])
+    if group:
+        name += '_' + group
+    if events != ALIGNMENTS:
+        name += '_' + '_'.join(events)
+    out = resolve_pooled_save_dir(processed_server, 'classify_transport', save=True)
     if not sessions:
         sessions = [s for s in meta_session.find_session_dirs(processed_server)
                     if os.path.exists(os.path.join(processed_server, s, transport.FILENAME))]
@@ -163,7 +225,7 @@ def classify_transport(server, processed_server, sessions=None, units=None, befo
     fig, axes = plt.subplots(len(features), len(events), sharex=True, sharey=True,
                              squeeze=False, figsize=(4.5 * len(events), 3.5 * len(features)))
     fig.suptitle('Cross-validated LDA classification of the ball properties through time')
-    scores = []
+    scores, confusion_rows, figures = [], [], [fig]
     for col, event in enumerate(events):
         title = event.replace('ttl_to_', '').replace('_', ' ')
         axes[0, col].set_title('Aligned to {}'.format(title))
@@ -186,6 +248,19 @@ def classify_transport(server, processed_server, sessions=None, units=None, befo
                 scores.extend((event, feature, label, t, a, r['chance'], r['n_neurons'])
                               for label, r in datasets
                               for t, a in zip(times, r['accuracy']))
+                confusions = _peak_confusions(sessions_data, result, times,
+                                              transport.BALL[feature], n_folds, seed)
+                if confusions:
+                    figures.append(_plot_confusions(
+                        confusions, '{} confusion at peak accuracy, aligned to {}'.format(
+                            feature.capitalize(), title)))
+                    plotting.savefig(out, '{}_confusion_{}_{}'.format(name, event, feature),
+                                     fig=figures[-1], dpi=150)
+                confusion_rows.extend(
+                    (event, feature, dataset, time, true, predicted, matrix[i, j])
+                    for dataset, time, _, classes, matrix in confusions
+                    for (i, true), (j, predicted) in itertools.product(
+                        enumerate(classes), repeat=2))
             else:
                 ax.axvline(0.0, color='k', linewidth=0.8, linestyle=':')
                 ax.text(.5, .5, 'No classifiable sessions', ha='center', transform=ax.transAxes)
@@ -194,18 +269,17 @@ def classify_transport(server, processed_server, sessions=None, units=None, befo
             if idx == len(features) - 1:
                 ax.set_xlabel('Time, s')
     fig.tight_layout()
-    if group:
-        name += '_' + group
-    if events != ALIGNMENTS:
-        name += '_' + '_'.join(events)
-    out = resolve_pooled_save_dir(processed_server, 'classify_transport', save=True)
     plotting.savefig(out, name, fig=fig, dpi=150)
     io.export_csv_vertical(os.path.join(out, name + '.csv'),
                            ('event', 'feature', 'dataset', 'time_s', 'accuracy',
                             'shuffle_{:.0f}th_percentile'.format(SHUFFLE_PERCENTILE),
                             'n_neurons'), scores)
+    io.export_csv_vertical(os.path.join(out, name + '_confusion.csv'),
+                           ('event', 'feature', 'dataset', 'peak_time_s', 'true', 'predicted',
+                            'fraction'), confusion_rows)
     if show:
         plt.show()
     else:
-        plt.close(fig)
+        for figure in figures:
+            plt.close(figure)
     return os.path.join(out, name + '.png')

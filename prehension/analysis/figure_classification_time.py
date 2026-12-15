@@ -105,7 +105,8 @@ def classify_sessions_data(sessions_data, bin_centers, n_folds, shuffle_percenti
             X_pooled, labels_pooled, n_folds=n_folds, processes=processes, seed=seed)
         chance = chance_level(shuffle, shuffle_percentile)
         pooled_result = {'accuracy': accuracy, 'chance': chance,
-                         'conditions': conditions, 'n_neurons': X_pooled.shape[1]}
+                         'conditions': conditions, 'n_neurons': X_pooled.shape[1],
+                         'X': X_pooled, 'labels': labels_pooled}
         rs('Pooled {} neurons across {} sessions, {} conditions, {} pseudo-trials '
            '(peak accuracy {:.2f}, chance {:.2f}).'.format(
                X_pooled.shape[1], len(sessions_data), len(conditions), len(labels_pooled),

@@ -65,6 +65,28 @@ def cv_lda_accuracy(features, labels, n_folds, seed):
     return float(np.mean(scores))
 
 
+def cv_lda_confusion(features, labels, n_folds, seed):
+    """Row-normalized confusion matrix of k-fold cross-validated LDA predictions.
+
+    Uses the stratified folds of cv_lda_accuracy; every sample is predicted once, by the
+    model trained without its fold.  Returns (classes, matrix): row i is true class
+    classes[i], column j predicted class classes[j], and each row sums to 1.  matrix is None
+    when classification is undefined (see cv_lda_accuracy).
+    """
+    from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+    from sklearn.model_selection import StratifiedKFold, cross_val_predict
+
+    classes, encoded, counts = np.unique(labels, return_inverse=True, return_counts=True)
+    folds = int(min(n_folds, counts.min())) if classes.size >= 2 else 0
+    if folds < 2:
+        return classes, None
+    skf = StratifiedKFold(n_splits=folds, shuffle=True, random_state=seed)
+    predicted = cross_val_predict(LinearDiscriminantAnalysis(), features, encoded, cv=skf)
+    matrix = np.zeros((classes.size, classes.size))
+    np.add.at(matrix, (encoded, predicted), 1)
+    return classes, matrix / matrix.sum(axis=1, keepdims=True)
+
+
 def _classify_timepoint(task):
     """Worker: real and single-shuffle cross-validated accuracy for one time bin.
 
