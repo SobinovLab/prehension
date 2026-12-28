@@ -42,7 +42,7 @@ def figure_transport_peth(server, processed_server, session, group='weight', uni
     labelled, spikes, unit_ids, _ = load_transport_session(
         server, processed_server, session, units, features=(group,))
     groups = transport.BALL[group]
-    colors = ('forestgreen', 'goldenrod', 'firebrick') if group == 'weight' else ('C0', 'C1', 'C2')
+    colors = ('teal', 'goldenrod', 'firebrick') if group == 'weight' else ('C0', 'C1', 'C2')
     panels = []
     for event in transport.EVENTS:
         pairs, trains, edges = event_windows(labelled, spikes, event, before, after)

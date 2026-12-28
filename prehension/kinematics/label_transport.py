@@ -171,7 +171,7 @@ def _label_trial(trial, keys, names, videos, logs, row, save, position, total):
         fig.canvas.draw_idle()
 
     choices = {}
-    colors = {'green': '#74cf88', 'yellow': '#ffdf5b', 'red': '#f5847e'}
+    colors = {'teal': '#5cc4bc', 'yellow': '#ffdf5b', 'red': '#f5847e'}
     hatches = {'smooth': '', 'mid': '..', 'rough': 'xxxx'}
     for j, (feature, options) in enumerate(transport.BALL.items()):
         x = .04 + j * .475
@@ -234,14 +234,21 @@ def _label_trial(trial, keys, names, videos, logs, row, save, position, total):
     return advance
 
 
-def label_transport(server, processed_server, session, trials=None, cameras=None, unset=False):
+def label_transport(server, processed_server, session, trials=None, cameras=None, unset=False,
+                    successful_only=True):
+    """Label the selected trials one by one; transport_trials.csv keeps a row for every trial.
+
+    Shows only the successful trials unless successful_only is False; `trials` (trial
+    numbers) and `unset` (trials missing an event or property) narrow the selection further.
+    """
     processed = Path(processed_server) / session
     mstruct, _, _, all_trials = meta_session.load_meta_information(
         str(Path(server) / session), str(processed))
     path = processed / transport.FILENAME
     rows = transport.initialize_annotations(path, all_trials)
     selected = [trial for trial in all_trials
-                if (not trials or trial.trial_number in trials)
+                if (trial.success or not successful_only)
+                and (not trials or trial.trial_number in trials)
                 and (not unset or not all(rows[transport.trial_id(trial)].values()))]
     if not selected:
         print('No trials match the selection.')

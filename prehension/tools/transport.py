@@ -29,7 +29,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 EVENTS = ('first_contact', 'ball_lift', 'ball_release')
-BALL = {'weight': ('green', 'yellow', 'red'), 'texture': ('smooth', 'mid', 'rough')}
+BALL = {'weight': ('teal', 'yellow', 'red'), 'texture': ('smooth', 'mid', 'rough')}
 COLUMNS = ('trial_id', *EVENTS, *BALL)
 FILENAME = 'transport_trials.csv'
 
@@ -60,6 +60,9 @@ def read_annotations(path):
             key = row['trial_id']
             if not key or key in rows or None in row or None in row.values():
                 raise ValueError('Invalid or duplicate trial row {!r} in {}'.format(key, path))
+            # Older session tables called the teal weight green.
+            if row['weight'] == 'green':
+                row['weight'] = 'teal'
             rows[key] = row
     return rows
 

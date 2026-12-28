@@ -5,7 +5,8 @@ Mark transport events and ball properties in two synchronized camera views.
 
 For each trial, marks the TTL-relative first contact, ball lift and ball release and chooses
 the ball weight and texture.  Saves after every trial to transport_trials.csv in the
-processed session, which classify_transport and figure_transport_peth read.
+processed session, which classify_transport and figure_transport_peth read.  Only successful
+trials are shown unless --include_unsuccessful is given.
 
 Copyright (C) 2026 Anton Sobinov
 https://github.com/SobinovLab/prehension
@@ -41,8 +42,11 @@ if __name__ == '__main__':
     parser.add_argument('--unset', action='store_true',
                         help='Only show trials missing an event, weight or texture. '
                              'Can combine with --trials.')
+    parser.add_argument('--include_unsuccessful', dest='successful_only', action='store_false',
+                        help='Also show unsuccessful trials. By default only successful trials '
+                             'are shown.')
     parser.add_argument('--cameras', nargs=2, metavar=('CAM1', 'CAM2'),
                         help='Two camera names, e.g. cam22401385 cam22459048.')
     args = parser.parse_args(argv)
     label_transport(args.server, args.processed_server, args.session, args.trials, args.cameras,
-                    unset=args.unset)
+                    unset=args.unset, successful_only=args.successful_only)
